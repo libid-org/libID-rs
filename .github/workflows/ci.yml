@@ -185,7 +185,7 @@ jobs:
         run: ./.github/workflows/scripts/tlsn-lock.sh 40a069565a2eaecbb5e691dbc634be20e8498daf
 
   # ---------------------------------------------------------------------------
-  # Publishability, checked on every PR: the four publishable crates dry-run
+  # Publishability, checked on every PR: the five publishable crates dry-run
   # from a plain checkout. Cargo (>= 1.90) verifies interdependent packages
   # against a simulated registry, so unpublished intra-workspace versions
   # resolve. libid-tlsn is publish = false and is deliberately not named
@@ -213,6 +213,7 @@ jobs:
           -p libid-transcript
           -p libid-ceremony
           -p libid-signer
+          -p libid-limits
 
   # ---------------------------------------------------------------------------
   # Release-only jobs from here down. A release is cut by publishing a GitHub

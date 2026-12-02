@@ -1,0 +1,17 @@
+[package]
+name = "libid-limits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Per-client limits for libID services: fixed-window limits parsed from `<count>/<window>` settings, and the client a proxied request came from (rightmost X-Forwarded-For, IPv6 keyed at its /48)."
+keywords = ["rate-limit", "x-forwarded-for", "client-ip"]
+categories = ["network-programming", "web-programming"]
+
+[dependencies]
+bytesize.workspace = true
+forwarded-header-value.workspace = true
+http.workspace = true
+humantime.workspace = true
+ipnet.workspace = true

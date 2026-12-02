@@ -41,6 +41,13 @@ aws-sdk-kms = { version = "1", default-features = false, features = [
 # in a patch release would change what every notary signs.
 bincode = { version = "=2.0.1", features = ["derive"] }
 hex = "0.4"
+# libid-limits: the client-address headers, window sizes and durations it
+# parses.
+bytesize = "1"
+forwarded-header-value = "0.1"
+http = "1"
+humantime = "2"
+ipnet = "2"
 # The ceremony profiles, generated in libid-contracts from the same
 # `profiles.json` its verifiers read. Zero dependencies of its own.
 libid-profiles = "0.18"
