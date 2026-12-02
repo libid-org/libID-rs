@@ -15,6 +15,5 @@ pub use client_ip::{
 };
 pub use window::{
     Window,
-    WindowLimit,
     WindowLimits,
 };

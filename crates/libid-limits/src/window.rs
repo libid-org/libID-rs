@@ -14,9 +14,9 @@ use bytesize::ByteSize;
 
 /// At most `limit` units per `window`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowLimit {
-    pub limit: u64,
-    pub window: Duration,
+struct WindowLimit {
+    limit: u64,
+    window: Duration,
 }
 
 /// A set of windows that must all have room, e.g. an hour and a day. Empty is
@@ -98,7 +98,7 @@ impl WindowLimits {
     /// The windows a store keys on: one per length, the tightest limit
     /// winning. Two entries of one length name the same row, and counting
     /// once per entry would charge every unit twice.
-    pub fn distinct(&self) -> Vec<WindowLimit> {
+    fn distinct(&self) -> Vec<WindowLimit> {
         let mut out: Vec<WindowLimit> = Vec::with_capacity(self.0.len());
         for w in &self.0 {
             match out.iter_mut().find(|o| o.window == w.window) {
@@ -109,10 +109,8 @@ impl WindowLimits {
         out
     }
 
-    /// The windows `now`, in Unix seconds, falls in: one per [`distinct`]
-    /// length.
-    ///
-    /// [`distinct`]: Self::distinct
+    /// The windows `now`, in Unix seconds, falls in: one per length, the
+    /// tightest limit winning.
     pub fn at(&self, now: u64) -> Vec<Window> {
         let window = |w: WindowLimit| {
             let secs = w.window.as_secs().max(1);
@@ -149,6 +147,10 @@ fn parse_units(s: &str) -> Result<u64, String> {
             .map(|size| size.as_u64())
             .map_err(|_| format!("'{s}': not a count (10) or a size (100MB)"))?,
     };
+    // `bytesize` saturates a size past 2^64 bytes.
+    if n == u64::MAX {
+        return Err(format!("'{s}': over 2^64 - 1"));
+    }
     if n == 0 {
         return Err(format!(
             "'{s}': a limit of 0 admits nothing; omit the window instead"
@@ -190,7 +192,6 @@ mod tests {
             ("1GiB/1h", 1_073_741_824, hour),
             ("1.5MB/1h", 1_500_000, hour),
             ("2 M/1h", 2_000_000, hour),
-            ("99999999999G/1h", u64::MAX, hour),
         ];
         for (spec, limit, window) in cases {
             assert_eq!(
@@ -209,6 +210,7 @@ mod tests {
         assert!(refused("10").contains("<limit>/<window>"));
         assert!(refused("10/1").contains("unit"));
         assert!(refused("0/1m").contains("admits nothing"));
+        assert!(refused("99999999999G/1m").contains("over 2^64"));
         assert!(refused("10/0m").contains("zero"));
         assert!(refused("10/1500ms").contains("whole seconds"));
         for bad in ["ten/1m", "B/1m", "2MM/1m", "2X/1m", "-1/1m"] {
