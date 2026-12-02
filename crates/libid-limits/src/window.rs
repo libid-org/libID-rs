@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+use bytesize::ByteSize;
+
 /// At most `limit` units per `window`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowLimit {
@@ -21,19 +23,19 @@ pub struct WindowLimit {
 /// unlimited.
 ///
 /// Parsed from a comma-separated list of `<limit>/<window>`. A limit is a
-/// count, with an optional `K`, `M` or `G` suffix (powers of ten), which may
-/// carry a `B`: `2M` and `100MB` are both counts. A window is a humantime
-/// duration of whole seconds: `30s`, `1m`, `1h`, `24h`.
+/// count, or a size as `bytesize` reads it: `2M` and `100MB` in powers of
+/// ten, `1GiB` in powers of two, `1.5MB` in fractions. A window is a
+/// humantime duration of whole seconds: `30s`, `1m`, `1h`, `24h`.
 ///
 /// ```
 /// use libid_limits::WindowLimits;
 ///
 /// let gas: WindowLimits = "2M/1h,15M/24h".parse().unwrap();
-/// assert_eq!(gas.0[0].limit, 2_000_000);
+/// assert_eq!(gas.smallest(), Some(2_000_000));
 /// assert_eq!(gas.to_string(), "2000000/3600s,15000000/86400s");
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowLimits(pub Vec<WindowLimit>);
+pub struct WindowLimits(Vec<WindowLimit>);
 
 /// One window a moment falls in: `secs` long from `start`, holding `limit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +45,7 @@ pub struct Window {
     /// Its start in Unix seconds, part of its key.
     pub start: u64,
     /// The units it holds.
-    pub limit: u64,
+    pub(crate) limit: u64,
 }
 
 impl Window {
@@ -71,7 +73,7 @@ impl FromStr for WindowLimits {
         for entry in spec.split(',') {
             let entry = entry.trim();
             let (limit, window) = entry.split_once('/').ok_or_else(|| {
-                format!("'{entry}': expected <limit>/<window>, e.g. 10/1m or 2M/1h")
+                format!("'{entry}': expected <limit>/<window>, e.g. 10/1m or 100MB/1h")
             })?;
             out.push(WindowLimit {
                 limit: parse_units(limit.trim())?,
@@ -86,11 +88,6 @@ impl FromStr for WindowLimits {
 impl WindowLimits {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// The longest window, how long any count has to be kept.
-    pub fn longest(&self) -> Option<Duration> {
-        self.0.iter().map(|w| w.window).max()
     }
 
     /// The smallest limit: more units than this never fit.
@@ -145,18 +142,13 @@ impl fmt::Display for WindowLimits {
 }
 
 fn parse_units(s: &str) -> Result<u64, String> {
-    let invalid =
-        || format!("'{s}': not a count (10), or one with a K, M or G suffix (2M)");
-    let digits = s.strip_suffix(['B', 'b']).unwrap_or(s);
-    let (digits, scale) = match digits.char_indices().last() {
-        Some((i, 'K' | 'k')) => (&digits[..i], 1_000),
-        Some((i, 'M' | 'm')) => (&digits[..i], 1_000_000),
-        Some((i, 'G' | 'g')) => (&digits[..i], 1_000_000_000),
-        _ if digits.len() < s.len() => return Err(invalid()),
-        _ => (digits, 1),
+    let n = match s.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => s
+            .parse::<ByteSize>()
+            .map(|size| size.as_u64())
+            .map_err(|_| format!("'{s}': not a count (10) or a size (100MB)"))?,
     };
-    let n = digits.trim().parse::<u64>().map_err(|_| invalid())?;
-    let n = n.checked_mul(scale).ok_or_else(invalid)?;
     if n == 0 {
         return Err(format!(
             "'{s}': a limit of 0 admits nothing; omit the window instead"
@@ -186,14 +178,19 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_parses_counts_and_suffixed_counts() {
+    fn a_spec_parses_counts_and_sizes() {
         let hour = Duration::from_secs(3600);
         let cases = [
             ("10/1m", 10, Duration::from_secs(60)),
             ("100MB/1h", 100_000_000, hour),
             ("2M/1h", 2_000_000, hour),
             ("1KB/1h", 1_000, hour),
+            ("1GB/1h", 1_000_000_000, hour),
             ("3g/1h", 3_000_000_000, hour),
+            ("1GiB/1h", 1_073_741_824, hour),
+            ("1.5MB/1h", 1_500_000, hour),
+            ("2 M/1h", 2_000_000, hour),
+            ("99999999999G/1h", u64::MAX, hour),
         ];
         for (spec, limit, window) in cases {
             assert_eq!(
@@ -214,14 +211,7 @@ mod tests {
         assert!(refused("0/1m").contains("admits nothing"));
         assert!(refused("10/0m").contains("zero"));
         assert!(refused("10/1500ms").contains("whole seconds"));
-        for bad in [
-            "ten/1m",
-            "B/1m",
-            "2MM/1m",
-            "2X/1m",
-            "-1/1m",
-            "99999999999G/1m",
-        ] {
+        for bad in ["ten/1m", "B/1m", "2MM/1m", "2X/1m", "-1/1m"] {
             assert!(refused(bad).contains("not a count"), "{bad}");
         }
     }
@@ -231,7 +221,10 @@ mod tests {
         let w = limits("15M/24h, 2M/1h");
         assert_eq!(w.0[0].window, Duration::from_secs(3600));
         assert_eq!(w.to_string(), "2000000/3600s,15000000/86400s");
-        assert_eq!(w.longest(), Some(Duration::from_secs(86400)));
+        assert_eq!(
+            limits("10/1m, 60/30m,100/1h").to_string(),
+            "10/60s,60/1800s,100/3600s"
+        );
         assert_eq!(w.smallest(), Some(2_000_000));
         assert_eq!(WindowLimits::default().to_string(), "unlimited");
     }

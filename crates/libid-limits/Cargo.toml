@@ -10,6 +10,7 @@ keywords = ["rate-limit", "x-forwarded-for", "client-ip"]
 categories = ["network-programming", "web-programming"]
 
 [dependencies]
+bytesize.workspace = true
 forwarded-header-value.workspace = true
 http.workspace = true
 humantime.workspace = true
