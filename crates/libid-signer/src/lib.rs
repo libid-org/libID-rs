@@ -22,6 +22,11 @@
 //! high-s signatures as malleable. `AwsSigner` handles the DER decode and the
 //! low-s flip; do not reimplement it.
 
+use std::{
+    collections::HashMap,
+    fmt,
+};
+
 use alloy::{
     network::EthereumWallet,
     primitives::{
@@ -57,15 +62,29 @@ pub enum SignerError {
     },
 }
 
+impl SignerError {
+    /// This error, said of the entry at `slot` of a signer list.
+    fn in_slot(self, slot: usize) -> Self {
+        match self {
+            Self::SignerConfig { detail } => Self::SignerConfig {
+                detail: format!("slot {slot}: {detail}"),
+            },
+            build @ Self::SignerBuild { .. } => build,
+        }
+    }
+}
+
 /// Result alias for signer construction.
 pub type Result<T> = std::result::Result<T, SignerError>;
 
-/// Where a signing key lives.
-#[derive(Debug, Clone)]
+/// Where a signing key lives. Its `Debug` prints [`SignerSource::describe`],
+/// so a key never reaches a debug line.
+#[derive(Clone)]
 pub enum SignerSource {
     /// Hex-encoded secp256k1 private key, with or without a `0x` prefix.
     PrivateKey(String),
-    /// An AWS KMS key id, alias (`alias/testnet-notary`) or full ARN.
+    /// An AWS KMS key id, multi-Region key id (`mrk-…`), alias
+    /// (`alias/testnet-notary`) or the ARN of a key or alias.
     /// Region and credentials come from the ambient AWS config chain
     /// (AWS_REGION, profile, IRSA/IMDS) — there is nothing to configure here.
     Kms(String),
@@ -74,18 +93,15 @@ pub enum SignerSource {
 impl SignerSource {
     /// Classifies a key spec by SHAPE — no prefixes, no configuration.
     ///
-    /// The two forms are structurally disjoint, so nothing else is needed:
-    /// a secp256k1 private key is exactly 64 hex chars (optionally `0x`-
-    /// prefixed), while every KMS identifier contains a non-hex character —
-    /// key ids are UUIDs (dashes), alias names start `alias/`, ARNs have
-    /// colons. Anything that parses as a key is a key; anything else is
-    /// handed to KMS.
+    /// The two forms are structurally disjoint: a secp256k1 private key is
+    /// exactly 64 hex digits (optionally `0x`-prefixed), and a KMS reference
+    /// is a key id (a UUID), a multi-Region key id (`mrk-` and 32 hex
+    /// digits), an `alias/` name or a `kms` ARN. Anything else is refused:
+    /// a quoted, truncated or mistyped key is still a key, and taken as a KMS
+    /// id it would travel to AWS and into every message naming that id.
     ///
-    /// The one dangerous middle case is handled explicitly: an ALL-HEX value
-    /// of the wrong length is a mangled private key (truncated paste, missing
-    /// byte), not a KMS id. Treating it as one would ship the mistake to AWS
-    /// and come back as a confusing NotFoundException — so it is rejected
-    /// here, by name.
+    /// A refusal says what is wrong with the spec, at most its length, and
+    /// never quotes it.
     ///
     /// Use this everywhere a key is configured, so "switch a component to
     /// KMS" is a config edit, not a code change.
@@ -103,14 +119,49 @@ impl SignerSource {
             }
             return Err(SignerError::SignerConfig {
                 detail: format!(
-                    "'{}…' looks like a hex private key but has {} hex chars, \
-                     expected 64 — refusing to treat it as a KMS key id",
-                    &entry[..entry.len().min(8)],
+                    "a hex private key of {} hex digits, expected 64",
                     hexish.len()
                 ),
             });
         }
-        Ok(Self::Kms(entry.to_string()))
+        if Self::is_kms_id(entry) {
+            return Ok(Self::Kms(entry.to_string()));
+        }
+        Err(SignerError::SignerConfig {
+            detail: "neither a 64-hex-digit private key nor an AWS KMS key id, \
+                     multi-Region key id, alias or ARN"
+                .into(),
+        })
+    }
+
+    /// Whether `id` has the shape of an AWS KMS key reference: a key id
+    /// (a UUID), a multi-Region key id, an `alias/` name, or the ARN of a key
+    /// or alias in an `aws` partition.
+    fn is_kms_id(id: &str) -> bool {
+        let named = |name: &str, extra: char| {
+            !name.is_empty()
+                && name.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '_' | '-')
+                        || c == extra
+                })
+        };
+        let key_id = id.len() == 36
+            && id.char_indices().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == '-',
+                _ => c.is_ascii_hexdigit(),
+            });
+        let multi_region = id
+            .strip_prefix("mrk-")
+            .is_some_and(|h| h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        let alias = id
+            .strip_prefix("alias/")
+            .is_some_and(|name| named(name, '/'));
+        let arn = matches!(
+            id.splitn(4, ':').collect::<Vec<_>>()[..],
+            ["arn", partition, "kms", rest] if partition.starts_with("aws") && named(rest, ':')
+        );
+        key_id || multi_region || alias || arn
     }
 
     /// Parses a comma-separated list of specs:
@@ -119,28 +170,32 @@ impl SignerSource {
     /// alias/testnet-wallet-0,alias/testnet-wallet-1
     /// ```
     ///
-    /// Each entry goes through [`Self::from_spec`]; the only logic on top is
-    /// the duplicate guard, which is domain-specific and no library provides:
+    /// Each entry goes through [`Self::from_spec`], and a refusal names the
+    /// entry by its slot, counted from 0 over the non-empty entries. The only
+    /// logic on top is the duplicate guard, which is domain-specific and no
+    /// library provides:
     /// two pool slots sharing one key share a nonce sequence, silently
     /// reintroducing the contention a wallet pool exists to remove —
     /// surfacing as sporadic "nonce too low" under load rather than a config
     /// error.
     pub fn parse_list(spec: &str) -> Result<Vec<Self>> {
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut slots = HashMap::new();
         for raw in spec.split(',') {
             let entry = raw.trim();
             if entry.is_empty() {
                 continue;
             }
-            if !seen.insert(entry.to_string()) {
+            let slot = out.len();
+            if let Some(first) = slots.insert(entry, slot) {
                 return Err(SignerError::SignerConfig {
                     detail: format!(
-                        "duplicate pool signer '{entry}' — each slot needs its own key"
+                        "duplicate pool signer: slot {slot} repeats slot {first} — \
+                         each slot needs its own key"
                     ),
                 });
             }
-            out.push(Self::from_spec(entry)?);
+            out.push(Self::from_spec(entry).map_err(|e| e.in_slot(slot))?);
         }
         if out.is_empty() {
             return Err(SignerError::SignerConfig {
@@ -177,9 +232,9 @@ impl SignerSource {
         match self {
             Self::PrivateKey(hex_key) => {
                 let raw = hex_key.strip_prefix("0x").unwrap_or(hex_key);
-                let bytes = hex::decode(raw).map_err(|e| SignerError::SignerBuild {
+                let bytes = hex::decode(raw).map_err(|_| SignerError::SignerBuild {
                     op: "decode signing key".into(),
-                    detail: format!("{e}"),
+                    detail: "not a hex string".into(),
                 })?;
                 // from_slice panics on a length mismatch, so check first and
                 // return a readable error instead of aborting the process.
@@ -190,10 +245,10 @@ impl SignerSource {
                     });
                 }
                 let sk: FixedBytes<32> = FixedBytes::from_slice(&bytes);
-                let mut signer = PrivateKeySigner::from_bytes(&sk).map_err(|e| {
+                let mut signer = PrivateKeySigner::from_bytes(&sk).map_err(|_| {
                     SignerError::SignerBuild {
                         op: "create signer".into(),
-                        detail: format!("{e}"),
+                        detail: "not a valid secp256k1 private key".into(),
                     }
                 })?;
                 if let Some(id) = chain_id {
@@ -258,6 +313,12 @@ impl SignerSource {
                 })
             }
         }
+    }
+}
+
+impl fmt::Debug for SignerSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
     }
 }
 
@@ -435,6 +496,140 @@ mod tests {
                 SignerSource::Kms(k) if k == id),
                 "{id}"
             );
+        }
+    }
+
+    /// A key whose every four-digit run is absent from any message this crate
+    /// writes, so [`holds_part`] can tell when one quotes it.
+    const MARKER_KEY: &str =
+        "9a7f3c1e9a7f3c1e9a7f3c1e9a7f3c1e9a7f3c1e9a7f3c1e9a7f3c1e9a7f3c1e";
+
+    /// Whether `text` quotes any four consecutive characters of `key`.
+    fn holds_part(text: &str, key: &str) -> bool {
+        let text = text.to_ascii_lowercase();
+        let key = key.to_ascii_lowercase();
+        key.as_bytes()
+            .windows(4)
+            .any(|run| text.contains(std::str::from_utf8(run).unwrap()))
+    }
+
+    impl SignerError {
+        /// Asserts that neither the message nor the debug form quotes `key`.
+        fn assert_quotes_nothing_of(&self, key: &str) {
+            assert!(!holds_part(&self.to_string(), key), "Display: {self}");
+            assert!(!holds_part(&format!("{self:?}"), key), "Debug: {self:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_length_hex_is_refused_by_its_length_alone() {
+        for spec in [
+            MARKER_KEY[..62].to_string(),
+            MARKER_KEY[..40].to_string(),
+            format!("0x{}", &MARKER_KEY[..63]),
+        ] {
+            let err = SignerSource::from_spec(&spec).unwrap_err();
+            let digits = spec.trim_start_matches("0x").len();
+            assert!(
+                err.to_string().contains(&format!("of {digits} hex digits")),
+                "{err}"
+            );
+            err.assert_quotes_nothing_of(&spec);
+        }
+    }
+
+    #[test]
+    fn near_miss_keys_are_refused_not_taken_as_kms_ids() {
+        let stray = format!("{}#{}", &MARKER_KEY[..32], &MARKER_KEY[33..]);
+        for spec in [
+            format!("'{MARKER_KEY}'"),
+            format!("\"0x{MARKER_KEY}\""),
+            format!("0X{MARKER_KEY}"),
+            format!("0x{MARKER_KEY},"),
+            format!("{MARKER_KEY};"),
+            stray,
+        ] {
+            let err = SignerSource::from_spec(&spec)
+                .expect_err(&format!("accepted a near miss of {} chars", spec.len()));
+            assert!(matches!(err, SignerError::SignerConfig { .. }), "{err:?}");
+            err.assert_quotes_nothing_of(&spec);
+            assert!(!err.to_string().contains('#'), "{err}");
+        }
+    }
+
+    #[test]
+    fn kms_ids_are_taken_only_in_a_kms_shape() {
+        for id in [
+            "mrk-1234abcd12ab34cd56ef1234567890ab",
+            "arn:aws:kms:eu-central-1:000000000000:alias/testnet-deployer",
+            "arn:aws-us-gov:kms:us-gov-west-1:000000000000:key/mrk-1234abcd12ab34cd56ef1234567890ab",
+        ] {
+            assert!(
+                matches!(SignerSource::from_spec(id), Ok(SignerSource::Kms(k)) if k == id),
+                "{id}"
+            );
+        }
+        for spec in [
+            "alias/",
+            "alias/two words",
+            "mrk-1234",
+            "bfa1bb3b-53a5-491b-a825-32998fd43a3",
+            "arn:aws:s3:::bucket",
+            "arn:other:kms:eu-central-1:000000000000:alias/testnet-deployer",
+            "arn:aws:kms:",
+            "key/bfa1bb3b-53a5-491b-a825-32998fd43a3d",
+        ] {
+            assert!(
+                matches!(
+                    SignerSource::from_spec(spec),
+                    Err(SignerError::SignerConfig { .. })
+                ),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_names_a_repeated_key_by_its_slots() {
+        let err = SignerSource::parse_list(&format!(
+            "alias/a,{MARKER_KEY},alias/b, ,{MARKER_KEY}"
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("slot 3 repeats slot 1"), "{err}");
+        err.assert_quotes_nothing_of(MARKER_KEY);
+    }
+
+    #[test]
+    fn list_names_a_malformed_entry_by_its_slot() {
+        let spec = format!("'{MARKER_KEY}'");
+        let err = SignerSource::parse_list(&format!("alias/a,{spec}")).unwrap_err();
+        assert!(err.to_string().contains("slot 1:"), "{err}");
+        err.assert_quotes_nothing_of(&spec);
+    }
+
+    #[test]
+    fn source_debug_prints_its_description() {
+        let local = SignerSource::PrivateKey(MARKER_KEY.into());
+        assert_eq!(format!("{local:?}"), local.describe());
+        let kms = SignerSource::Kms("alias/testnet-deployer".into());
+        assert_eq!(format!("{kms:?}"), "AWS KMS alias/testnet-deployer");
+    }
+
+    #[tokio::test]
+    async fn malformed_local_key_fails_to_build_without_its_bytes() {
+        let stray = format!("{}#{}", &MARKER_KEY[..32], &MARKER_KEY[33..]);
+        for key in [
+            stray,
+            MARKER_KEY[..63].to_string(),
+            "0".repeat(64),
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".into(),
+        ] {
+            let err = SignerSource::PrivateKey(key.clone())
+                .build_managed(None)
+                .await
+                .expect_err("built a signer from a malformed key");
+            err.assert_quotes_nothing_of(&key);
+            assert!(!err.to_string().contains('#'), "{err}");
         }
     }
 
