@@ -138,13 +138,11 @@ impl SignerSource {
     /// (a UUID), a multi-Region key id, an `alias/` name, or the ARN of a key
     /// or alias in an `aws` partition.
     fn is_kms_id(id: &str) -> bool {
-        let named = |name: &str, extra: char| {
+        let named = |name: &str, punctuation: &[char]| {
             !name.is_empty()
-                && name.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(c, '/' | '_' | '-')
-                        || c == extra
-                })
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(&c))
         };
         let key_id = id.len() == 36
             && id.char_indices().all(|(i, c)| match i {
@@ -156,10 +154,11 @@ impl SignerSource {
             .is_some_and(|h| h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit()));
         let alias = id
             .strip_prefix("alias/")
-            .is_some_and(|name| named(name, '/'));
+            .is_some_and(|name| named(name, &['/', '_', '-']));
         let arn = matches!(
             id.splitn(4, ':').collect::<Vec<_>>()[..],
-            ["arn", partition, "kms", rest] if partition.starts_with("aws") && named(rest, ':')
+            ["arn", partition, "kms", rest]
+                if partition.starts_with("aws") && named(rest, &['/', '_', '-', ':'])
         );
         key_id || multi_region || alias || arn
     }
@@ -172,8 +171,9 @@ impl SignerSource {
     ///
     /// Each entry goes through [`Self::from_spec`], and a refusal names the
     /// entry by its slot, counted from 0 over the non-empty entries. The only
-    /// logic on top is the duplicate guard, which is domain-specific and no
-    /// library provides:
+    /// logic on top is the duplicate guard, which compares keys, so one local
+    /// key spelt with and without `0x` or in either case is a repeat. It is
+    /// domain-specific and no library provides it:
     /// two pool slots sharing one key share a nonce sequence, silently
     /// reintroducing the contention a wallet pool exists to remove —
     /// surfacing as sporadic "nonce too low" under load rather than a config
@@ -187,7 +187,8 @@ impl SignerSource {
                 continue;
             }
             let slot = out.len();
-            if let Some(first) = slots.insert(entry, slot) {
+            let source = Self::from_spec(entry).map_err(|e| e.in_slot(slot))?;
+            if let Some(first) = slots.insert(source.key(), slot) {
                 return Err(SignerError::SignerConfig {
                     detail: format!(
                         "duplicate pool signer: slot {slot} repeats slot {first} — \
@@ -195,7 +196,7 @@ impl SignerSource {
                     ),
                 });
             }
-            out.push(Self::from_spec(entry).map_err(|e| e.in_slot(slot))?);
+            out.push(source);
         }
         if out.is_empty() {
             return Err(SignerError::SignerConfig {
@@ -203,6 +204,19 @@ impl SignerSource {
             });
         }
         Ok(out)
+    }
+
+    /// The key this source signs with, in the one form every spec of it
+    /// shares: a local key's hex digits in lower case without `0x`, a KMS
+    /// reference as given.
+    fn key(&self) -> String {
+        match self {
+            Self::PrivateKey(hex_key) => hex_key
+                .strip_prefix("0x")
+                .unwrap_or(hex_key)
+                .to_ascii_lowercase(),
+            Self::Kms(key_id) => key_id.clone(),
+        }
     }
 
     /// A description safe to log. Never contains key material.
@@ -596,6 +610,17 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.to_string().contains("slot 3 repeats slot 1"), "{err}");
+        err.assert_quotes_nothing_of(MARKER_KEY);
+    }
+
+    #[test]
+    fn list_takes_one_key_spelt_two_ways_as_a_repeat() {
+        let err = SignerSource::parse_list(&format!(
+            "{MARKER_KEY},0x{}",
+            MARKER_KEY.to_ascii_uppercase()
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("slot 1 repeats slot 0"), "{err}");
         err.assert_quotes_nothing_of(MARKER_KEY);
     }
 
