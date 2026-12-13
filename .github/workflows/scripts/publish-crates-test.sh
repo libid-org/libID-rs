@@ -10,7 +10,8 @@
 #     with --no-verify --locked, in dependency order;
 #   - equal: a version whose `cksum` is the local .crate's sha256 is skipped;
 #   - different: any other `cksum` is refused, naming the crate and both hashes;
-#   - index error: an index that does not answer is refused.
+#   - index error: an entry that does not parse, and an index that does not
+#     answer, are refused.
 # Needs bash, curl, jq and python3.
 set -euo pipefail
 
@@ -115,6 +116,17 @@ grep -qF "libid-ceremony $version is on crates.io as $other, but this checkout p
   || fail "different: no refusal naming the crate and both hashes: $(cat "$work/out")"
 [[ ! -s "$work/publish.log" ]] || fail "different: published $(cat "$work/publish.log")"
 echo "ok: a version on the index with other bytes is refused before any publish"
+
+# Index error: signer's entry is not JSON.
+cp "$work/index/li/bi/libid-signer" "$work/signer.keep"
+echo "<html>not an index</html>" >"$work/index/li/bi/libid-signer"
+entry libid-ceremony "$version" "$(local_sum libid-ceremony)"
+sed -i.bak "/$other/d" "$work/index/li/bi/libid-ceremony"
+if run "http://127.0.0.1:$port" >"$work/out" 2>&1; then fail "unparseable entry: the run passed"; fi
+grep -qF "the index entry of libid-signer does not parse" "$work/out" || fail "unparseable entry: $(cat "$work/out")"
+[[ ! -s "$work/publish.log" ]] || fail "unparseable entry: published $(cat "$work/publish.log")"
+cp "$work/signer.keep" "$work/index/li/bi/libid-signer"
+echo "ok: an index entry that does not parse is refused before any publish"
 
 # Index error: nothing listens on the port the server held once it stops.
 kill "$server"
