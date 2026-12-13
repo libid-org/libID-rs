@@ -12,7 +12,7 @@
 #     re-run after a partial release passes over the half that landed;
 #   - present with any other `cksum`: refused, naming the crate and both
 #     hashes, since the registry holds bytes this checkout does not produce;
-#   - any other index answer: refused.
+#   - any other index answer, or an entry that does not parse: refused.
 # `publish` runs `cargo publish --no-verify --locked` for each crate <plan>
 # names. Nothing builds beside the token: the publish dry-run job
 # (`publish-check`) is the verify build. `cargo publish` waits for each crate
@@ -68,7 +68,13 @@ published_cksum() {
     return 1
   fi
   case "$code" in
-    200) jq -r --arg v "$version" 'select(.vers == $v).cksum' "$body" ;;
+    200)
+      if ! jq -r --arg v "$version" 'select(.vers == $v).cksum' "$body"; then
+        rm -f "$body"
+        echo "::error::the index entry of $crate does not parse" >&2
+        return 1
+      fi
+      ;;
     404) ;;
     *)
       rm -f "$body"
