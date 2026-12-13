@@ -1,24 +1,43 @@
 #!/usr/bin/env bash
-# Publish the publishable workspace crates to crates.io, in dependency order,
-# skipping any crate whose version is already on the registry.
+# Publish the publishable workspace crates to crates.io, in dependency order.
 #
-#   publish-crates.sh <version>
+#   publish-crates.sh check <version> <plan>    no token; writes <plan>
+#   publish-crates.sh publish <version> <plan>  CARGO_REGISTRY_TOKEN set
 #
-# CARGO_REGISTRY_TOKEN must be set in the environment; cargo reads it there.
+# `check` packages the crates with `cargo package --no-verify --locked` and
+# reads each one's <version> from the sparse index:
+#   - absent (the crate 404s, or lists no such version): the crate goes into
+#     <plan>, one name per line;
+#   - present with a `cksum` equal to the local .crate's sha256: skipped, so a
+#     re-run after a partial release passes over the half that landed;
+#   - present with any other `cksum`: refused, naming the crate and both
+#     hashes, since the registry holds bytes this checkout does not produce;
+#   - any other index answer: refused.
+# `publish` runs `cargo publish --no-verify --locked` for each crate <plan>
+# names. Nothing builds beside the token: the publish dry-run job
+# (`publish-check`) is the verify build. `cargo publish` waits for each crate
+# to appear in the index, so the next one resolves its intra-workspace
+# dependencies.
 #
-# Idempotent-ish: a re-run after a partially failed release must not
-# hard-fail on the half that already landed. The sparse index is the cheap
-# ground truth; 404 means never published. `cargo publish` itself waits for
-# each crate to appear in the index before returning, so the next crate in
-# the list can always resolve its just-published dependencies.
+# The four crates are packaged in one call: cargo then resolves their
+# intra-workspace versions among themselves before any is published, and a
+# lone crate would fail to resolve an unpublished dependency. The bytes are
+# the same either way.
 #
-# `libid-tlsn` is deliberately absent: it carries a git dependency on `tlsn`
-# (unpublished upstream) and is `publish = false` — consumers take it as a
-# git dependency on this repo's release tag.
+# Run from the repository root. CRATES_INDEX_URL overrides the sparse index,
+# CARGO_BIN the cargo binary, and CARGO_TARGET_DIR is honoured as cargo does.
+#
+# `libid-tlsn` is absent: it carries a git dependency on `tlsn` (unpublished
+# upstream) and is `publish = false`. Consumers take it as a git dependency on
+# this repo's release tag.
 set -euo pipefail
 
-version="${1:?usage: publish-crates.sh <version>}"
-: "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN must be set}"
+usage="usage: publish-crates.sh check|publish <version> <plan>"
+mode="${1:?$usage}"
+version="${2:?$usage}"
+plan="${3:?$usage}"
+cargo="${CARGO_BIN:-cargo}"
+index="${CRATES_INDEX_URL:-https://index.crates.io}"
 
 # Dependency order: crypto has no intra-workspace deps; transcript is
 # standalone; ceremony depends on crypto; signer dev-depends on crypto.
@@ -30,14 +49,68 @@ index_path() {
   printf '%s/%s/%s' "${name:0:2}" "${name:2:2}" "$name"
 }
 
-for crate in "${CRATES[@]}"; do
-  published="$(curl -fsSL "https://index.crates.io/$(index_path "$crate")" | jq -r .vers || true)"
-  if grep -qxF "$version" <<<"$published"; then
-    echo "::notice::$crate $version is already on crates.io; skipping publish."
-    continue
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
   fi
-  echo "Publishing $crate $version"
-  cargo publish -p "$crate"
-done
+}
 
-echo "OK: all publishable crates are on crates.io at $version."
+# Prints the index `cksum` of <crate> <version>, or nothing when the registry
+# has no such version. Fails on any answer other than 200 or 404.
+published_cksum() {
+  local crate="$1" body code
+  body="$(mktemp)"
+  if ! code="$(curl -sS -o "$body" -w '%{http_code}' "$index/$(index_path "$crate")")"; then
+    rm -f "$body"
+    echo "::error::reading the index entry of $crate failed" >&2
+    return 1
+  fi
+  case "$code" in
+    200) jq -r --arg v "$version" 'select(.vers == $v).cksum' "$body" ;;
+    404) ;;
+    *)
+      rm -f "$body"
+      echo "::error::the index answered $code for $crate" >&2
+      return 1
+      ;;
+  esac
+  rm -f "$body"
+}
+
+check() {
+  local packages=() crate local_sum remote_sum
+  for crate in "${CRATES[@]}"; do packages+=(-p "$crate"); done
+  "$cargo" package --no-verify --locked "${packages[@]}"
+  : >"$plan"
+  for crate in "${CRATES[@]}"; do
+    local_sum="$(sha256 "${CARGO_TARGET_DIR:-target}/package/$crate-$version.crate")"
+    remote_sum="$(published_cksum "$crate")"
+    if [[ -z "$remote_sum" ]]; then
+      echo "$crate $version is not on crates.io; it publishes."
+      echo "$crate" >>"$plan"
+    elif [[ "$remote_sum" == "$local_sum" ]]; then
+      echo "::notice::$crate $version is on crates.io with this checkout's bytes; skipping it."
+    else
+      echo "::error::$crate $version is on crates.io as $remote_sum, but this checkout packages $local_sum." >&2
+      return 1
+    fi
+  done
+}
+
+publish() {
+  : "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN must be set}"
+  local crate
+  while read -r crate; do
+    echo "Publishing $crate $version"
+    "$cargo" publish --no-verify --locked -p "$crate"
+  done <"$plan"
+  echo "OK: all publishable crates are on crates.io at $version."
+}
+
+case "$mode" in
+  check) check ;;
+  publish) publish ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
