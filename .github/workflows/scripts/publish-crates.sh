@@ -62,7 +62,8 @@ sha256() {
 published_cksum() {
   local crate="$1" body code
   body="$(mktemp)"
-  if ! code="$(curl -sS -o "$body" -w '%{http_code}' "$index/$(index_path "$crate")")"; then
+  # curl retries a timeout, a 429 and a 5xx, never a 404.
+  if ! code="$(curl -sS --max-time 30 --retry 3 -o "$body" -w '%{http_code}' "$index/$(index_path "$crate")")"; then
     rm -f "$body"
     echo "::error::reading the index entry of $crate failed" >&2
     return 1
