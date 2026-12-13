@@ -89,8 +89,10 @@ states its own layouts, revealing the whole of each direction.
 All crates share the single `[workspace.package]` version. A release is cut
 by publishing a GitHub Release tagged `v<version>`; CI verifies the tag
 matches the manifests, then publishes the four publishable crates in
-dependency order (already-published versions are skipped, so a re-run is
-safe). `libid-tlsn` ships via the same git tag instead.
+dependency order with `cargo publish --no-verify`. A version crates.io
+already holds is skipped when its bytes equal this checkout's package, so a
+re-run is safe, and refused when they differ. `libid-tlsn` ships via the same
+git tag instead.
 
 ## License
 
