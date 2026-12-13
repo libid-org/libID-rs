@@ -4,7 +4,7 @@
 #
 #   publish-crates.sh <version>
 #
-# CARGO_REGISTRY_TOKEN must be set in the environment.
+# CARGO_REGISTRY_TOKEN must be set in the environment; cargo reads it there.
 #
 # Idempotent-ish: a re-run after a partially failed release must not
 # hard-fail on the half that already landed. The sparse index is the cheap
@@ -37,7 +37,7 @@ for crate in "${CRATES[@]}"; do
     continue
   fi
   echo "Publishing $crate $version"
-  cargo publish -p "$crate" --token "$CARGO_REGISTRY_TOKEN"
+  cargo publish -p "$crate"
 done
 
 echo "OK: all publishable crates are on crates.io at $version."
