@@ -232,12 +232,20 @@ jobs:
       - name: Tag equals workspace version
         run: ./.github/workflows/scripts/verify-tag.sh "${{ github.event.release.tag_name }}"
 
+  # crates.io Trusted Publishing: crates.io trusts this workflow's runs in the
+  # `crates-io` environment, which admits only `v*` tag runs. The job trades
+  # its GitHub OIDC token for a crates.io token that lasts 30 minutes and is
+  # revoked when the job ends; no registry token is stored in the repo.
   publish-crates:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     timeout-minutes: 30
     if: github.event_name == 'release' && github.event.action == 'published'
     needs: [verify-tag, versions, tlsn-lock, rust, publish-check]
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -250,8 +258,12 @@ jobs:
       # Dependency order with a sparse-index idempotency check per crate: a
       # re-run after a partially failed release must not hard-fail on the
       # half that already landed. See the script for the crate list.
+      - name: crates.io token from Trusted Publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: cargo publish (dependency order, skip already-published)
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: ./.github/workflows/scripts/publish-crates.sh "${TAG#v}"
