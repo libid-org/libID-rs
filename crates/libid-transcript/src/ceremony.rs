@@ -940,6 +940,25 @@ mod tests {
         );
     }
 
+    /// X's id is counted by `"id":"`, as the verifier counts it: a nested
+    /// string id is a repeat, and a nested bare one is not.
+    #[test]
+    fn x_s_string_id_is_counted_by_its_own_anchor() {
+        let with = |nested: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\n\r\n{{\"data\":{{\"id\":\"7\",\"username\":\"alice\",\"pinned\":{nested}}}}}"
+            )
+            .into_bytes()
+        };
+        assert_eq!(
+            IdentityMembers::in_response(&with(r#"{"id":"2"}"#), &x_identity()).err(),
+            Some(LayoutError::RepeatedField("id".into(), 2))
+        );
+        let bare = with(r#"{"id":5}"#);
+        let members = IdentityMembers::in_response(&bare, &x_identity()).unwrap();
+        assert_eq!(&bare[members.id.value], b"7");
+    }
+
     #[test]
     fn a_github_id_s_value_is_the_digits_without_the_whitespace_before_the_comma() {
         // The whitespace before `,` is revealed with the terminator.
@@ -1111,6 +1130,31 @@ mod tables {
             "Transfer-Encoding: gzip, chunked",
             "Transfer-Encoding: identity",
             "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+        ] {
+            let recv = github_response(
+                head,
+                "1f\r\n{\"login\":\"octocat\",\"id\":583231}\r\n0\r\n\r\n",
+            );
+            assert!(
+                matches!(
+                    IdentityMembers::in_response(
+                        &recv,
+                        &profiles::GITHUB.identity.unwrap()
+                    ),
+                    Err(LayoutError::UndecodableBody(_))
+                ),
+                "{head}"
+            );
+        }
+    }
+
+    /// A header name followed by whitespace, and chunked beside
+    /// `Content-Length`, are framing RFC 9112 calls invalid or ambiguous.
+    #[test]
+    fn an_invalid_or_ambiguous_framing_is_refused() {
+        for head in [
+            "Transfer-Encoding : chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 31",
         ] {
             let recv = github_response(
                 head,
