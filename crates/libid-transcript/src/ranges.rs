@@ -178,11 +178,7 @@ impl JsonMember {
         // member -- [`key_and_value`] says why.
         let (start, quote) = key_and_value(body, field, true)?;
         let value = quote.checked_add(1)?;
-        let close = body
-            .get(value..)?
-            .iter()
-            .position(|&b| b == b'"')?
-            .checked_add(value)?;
+        let close = string_end(body, value)?;
         Some(Self {
             // From the opening `"` of the key through the closing `"` of the value.
             member: start..close.checked_add(1)?,
@@ -367,6 +363,19 @@ fn key_and_value(body: &[u8], field: &str, quoted: bool) -> Option<(usize, usize
             }
         }
         from = start.checked_add(1)?;
+    }
+}
+
+/// The offset of the `"` closing the JSON string whose contents start at
+/// `from`: a backslash escapes the byte after it, so `\"` stays inside.
+fn string_end(body: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    loop {
+        match body.get(at)? {
+            b'"' => return Some(at),
+            b'\\' => at = at.checked_add(2)?,
+            _ => at = at.checked_add(1)?,
+        }
     }
 }
 
@@ -751,5 +760,18 @@ mod tests {
         let recv =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"foo\":\"bar\"}";
         assert!(JsonMember::in_response(recv, "missing").is_none());
+    }
+
+    #[test]
+    fn an_escaped_quote_stays_inside_the_value() {
+        // The value `a"b\` as JSON writes it: an escaped quote, then an
+        // escaped backslash before the closing quote.
+        let recv = [
+            &b"HTTP/1.1 200 OK\r\n\r\n"[..],
+            br#"{"login":"a\"b\\","id":1}"#,
+        ]
+        .concat();
+        let member = JsonMember::in_response(&recv, "login").unwrap();
+        assert_eq!(&recv[member.value], br#"a\"b\\"#);
     }
 }
