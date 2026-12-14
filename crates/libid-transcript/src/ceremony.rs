@@ -8,7 +8,13 @@
 use std::ops::Range;
 
 use crate::{
-    ranges::{extract_response_body, find_first, Anchor, JsonMember, NotBareInteger},
+    ranges::{
+        extract_response_body,
+        find_first,
+        Anchor,
+        JsonMember,
+        NotBareInteger,
+    },
     Error,
 };
 
@@ -27,7 +33,8 @@ pub enum LayoutError {
     /// The named request header is absent.
     #[error("the request has no `{0}` header, so the layout has nothing to anchor on")]
     MissingHeader(&'static str),
-    /// The response does not start with `HTTP/1.1 200 `; its first line.
+    /// The response does not start with `HTTP/1.1 200 `; its first line, cut
+    /// at [`SHOWN_STATUS`] bytes.
     #[error(
         "the response's status line is `{0}`, where the verifier takes `HTTP/1.1 200`"
     )]
@@ -178,7 +185,11 @@ fn complement(reveal: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
 /// written again here would be a second copy of values whose whole problem is
 /// that copies drift in silence.
 pub use libid_profiles::{
-    self as profiles, IdShape, IdentitySession, Profile, TokenSession,
+    self as profiles,
+    IdShape,
+    IdentitySession,
+    Profile,
+    TokenSession,
 };
 
 impl Layout {
@@ -277,6 +288,10 @@ const STATUS_LINE: &[u8] = b"HTTP/1.1 200 ";
 /// The bytes closing a message head.
 const HEAD_BOUNDARY: &[u8] = b"\r\n\r\n";
 
+/// The most of a refused status line an error repeats: a response without a
+/// line end would otherwise echo all of it.
+pub const SHOWN_STATUS: usize = 64;
+
 /// A received direction as the Platform Verifier reads it: a `200` response,
 /// its head boundary, and its body decoded.
 struct Response<'a> {
@@ -291,12 +306,13 @@ impl<'a> Response<'a> {
     /// `1xx` before the `200` is refused too -- and its body decodes.
     fn read(recv: &'a [u8]) -> Result<Self, LayoutError> {
         if !recv.starts_with(STATUS_LINE) {
-            let line = find_first(recv, b"\r\n").map_or(recv, |end| &recv[..end]);
+            let end = find_first(recv, b"\r\n").unwrap_or(recv.len());
+            let line = &recv[..end.min(SHOWN_STATUS)];
             return Err(LayoutError::NotOk(String::from_utf8_lossy(line).into()));
         }
-        let body = extract_response_body(recv)?;
         let start = find_first(recv, HEAD_BOUNDARY)
             .ok_or_else(|| LayoutError::UndecodableBody("no response head".into()))?;
+        let body = extract_response_body(recv)?;
         Ok(Self {
             recv,
             boundary: start..start + HEAD_BOUNDARY.len(),
@@ -921,7 +937,7 @@ mod tests {
     /// committed beside it.
     #[test]
     fn a_response_naming_a_member_twice_is_refused() {
-        let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\",\"username\":\"victim\",\"username\":\"alice\"}";
+        let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\",\"username\":\"first\",\"username\":\"second\"}";
         let twice = Some(LayoutError::RepeatedField("username".into(), 2));
         assert_eq!(Layout::identity_response(recv, &x_identity()).err(), twice);
         assert_eq!(
@@ -989,6 +1005,16 @@ mod tests {
         assert_eq!(&recv[members.id.value.end..members.id.member.end], b" ,");
     }
 
+    /// A response with no head boundary is refused as having no head.
+    #[test]
+    fn a_response_without_a_head_is_refused() {
+        let recv: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n{}";
+        assert_eq!(
+            Layout::identity_response(recv, &x_identity()).err(),
+            Some(LayoutError::UndecodableBody("no response head".into()))
+        );
+    }
+
     #[test]
     fn a_missing_member_is_an_error() {
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"data\":{\"id\":\"7\"}}";
@@ -1001,7 +1027,14 @@ mod tests {
 
 #[cfg(test)]
 mod tables {
-    use super::{profiles, token_bearer, IdentityMembers, Layout, LayoutError};
+    use super::{
+        profiles,
+        token_bearer,
+        IdentityMembers,
+        Layout,
+        LayoutError,
+        SHOWN_STATUS,
+    };
 
     /// The ceremony profiles and the identity platform table name the same
     /// platforms.
@@ -1105,6 +1138,12 @@ mod tables {
     /// with their status line.
     #[test]
     fn a_response_other_than_http_1_1_200_is_refused() {
+        let unended = [b'x'; 2 * SHOWN_STATUS];
+        assert_eq!(
+            token_bearer(&unended).err(),
+            Some(LayoutError::NotOk("x".repeat(SHOWN_STATUS)))
+        );
+
         let body = r#"{"login":"octocat","id":583231}"#;
         for (status, refused) in [
             ("HTTP/1.1 404 Not Found", "HTTP/1.1 404 Not Found"),

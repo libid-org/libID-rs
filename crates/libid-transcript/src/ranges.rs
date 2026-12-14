@@ -524,7 +524,7 @@ mod tests {
     fn the_locator_returns_the_first_of_two_members() {
         // The locator only finds a member; the ceremony's `Response` counts
         // the anchor over the whole body and refuses this body.
-        let body = br#"{"login":"octocat","user":{"login":"impostor"}}"#;
+        let body = br#"{"login":"octocat","user":{"login":"second"}}"#;
         let range = member(body, "login").unwrap();
         assert_eq!(&body[range], br#""login":"octocat""#);
 
