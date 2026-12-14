@@ -11,6 +11,7 @@ use crate::{
     ranges::{
         extract_response_body,
         find_first,
+        Anchor,
         JsonMember,
         NotBareInteger,
     },
@@ -32,9 +33,19 @@ pub enum LayoutError {
     /// The named request header is absent.
     #[error("the request has no `{0}` header, so the layout has nothing to anchor on")]
     MissingHeader(&'static str),
-    /// The response body's chunked framing cannot be decoded.
+    /// The response does not start with `HTTP/1.1 200 `; its first line, cut
+    /// at [`SHOWN_STATUS`] bytes.
+    #[error(
+        "the response's status line is `{0}`, where the verifier takes `HTTP/1.1 200`"
+    )]
+    NotOk(String),
+    /// The response body cannot be read: no head, a transfer coding other
+    /// than `chunked` alone, or chunked framing that does not decode.
     #[error("the response body cannot be decoded: {0}")]
     UndecodableBody(String),
+    /// The response body holds the named member's anchor this many times.
+    #[error("the response's body holds the `{0}` anchor {1} times, where the verifier takes one")]
+    RepeatedField(String, usize),
     /// The named response member is absent, or split by the raw transcript's chunk framing.
     #[error("the response carries no `{0}` field where the profile expects one")]
     MissingField(String),
@@ -208,10 +219,15 @@ impl Layout {
         Self::revealing(core::iter::once(0..sent.len()), sent.len())
     }
 
-    /// The token response: the bearer's anchors revealed, everything else
-    /// committed.
+    /// The token response: its status line, its head boundary and the
+    /// bearer's anchors revealed, everything else committed.
     pub fn token_response(recv: &[u8]) -> Result<Self, LayoutError> {
-        Self::revealing(token_bearer(recv)?.anchors(), recv.len())
+        let response = Response::read(recv)?;
+        let bearer = response.bearer()?;
+        Self::revealing(
+            response.frame().into_iter().chain(bearer.anchors()),
+            recv.len(),
+        )
     }
 
     /// The identity request: everything revealed but the committed bearer.
@@ -226,18 +242,20 @@ impl Layout {
         Self::revealing([0..bearer.start, bearer.end..sent.len()], sent.len())
     }
 
-    /// The identity response: the anchors of the id and handle revealed, each
-    /// value and everything else committed, keeping the account's other fields
-    /// off chain.
+    /// The identity response: its status line, its head boundary and the
+    /// anchors of the id and handle revealed, each value and everything else
+    /// committed, keeping the account's other fields off chain.
     pub fn identity_response(
         recv: &[u8],
         session: &IdentitySession,
     ) -> Result<Self, LayoutError> {
-        let IdentityMembers { id, handle } = IdentityMembers::in_response(recv, session)?;
+        let response = Response::read(recv)?;
+        let IdentityMembers { id, handle } = response.identity(session)?;
 
         // JSON member order is not fixed; `Self::revealing` sorts, so this does
         // not assume one.
-        Self::revealing(id.anchors().into_iter().chain(handle.anchors()), recv.len())
+        let anchors = id.anchors().into_iter().chain(handle.anchors());
+        Self::revealing(response.frame().into_iter().chain(anchors), recv.len())
     }
 }
 
@@ -262,11 +280,104 @@ const ACCESS_TOKEN: &str = "access_token";
 /// The contract's `BEARER_PREFIX`: the bytes before the identity request's bearer.
 const BEARER_PREFIX: &[u8] = b"\r\nauthorization: Bearer ";
 
+/// The status line a verifier accepts, revealed at offset 0 of every
+/// response: version and code, without the reason phrase RFC 9112 leaves
+/// optional.
+const STATUS_LINE: &[u8] = b"HTTP/1.1 200 ";
+
+/// The bytes closing a message head.
+const HEAD_BOUNDARY: &[u8] = b"\r\n\r\n";
+
+/// The most of a refused status line an error repeats: a response without a
+/// line end would otherwise echo all of it.
+pub const SHOWN_STATUS: usize = 64;
+
+/// A received direction as the Platform Verifier reads it: a `200` response,
+/// its head boundary, and its body decoded.
+struct Response<'a> {
+    recv: &'a [u8],
+    /// The first `\r\n\r\n`, which closes the head.
+    boundary: Range<usize>,
+    body: Vec<u8>,
+}
+
+impl<'a> Response<'a> {
+    /// `recv`, refused unless it starts with [`STATUS_LINE`] -- so an interim
+    /// `1xx` before the `200` is refused too -- and its body decodes.
+    fn read(recv: &'a [u8]) -> Result<Self, LayoutError> {
+        if !recv.starts_with(STATUS_LINE) {
+            let end = find_first(recv, b"\r\n").unwrap_or(recv.len());
+            let line = &recv[..end.min(SHOWN_STATUS)];
+            return Err(LayoutError::NotOk(String::from_utf8_lossy(line).into()));
+        }
+        let start = find_first(recv, HEAD_BOUNDARY)
+            .ok_or_else(|| LayoutError::UndecodableBody("no response head".into()))?;
+        let body = extract_response_body(recv)?;
+        Ok(Self {
+            recv,
+            boundary: start..start + HEAD_BOUNDARY.len(),
+            body,
+        })
+    }
+
+    /// The status line and the head boundary, which every response layout
+    /// reveals besides its anchors.
+    fn frame(&self) -> [Range<usize>; 2] {
+        [0..STATUS_LINE.len(), self.boundary.clone()]
+    }
+
+    /// Refused when the body holds `anchor` more than once; an absent one is
+    /// the locator's to report.
+    fn at_most_once(&self, anchor: &Anchor, field: &str) -> Result<(), LayoutError> {
+        match anchor.count_in(&self.body) {
+            0 | 1 => Ok(()),
+            count => Err(LayoutError::RepeatedField(field.into(), count)),
+        }
+    }
+
+    /// The bearer member, refused when repeated or empty.
+    fn bearer(&self) -> Result<JsonMember, LayoutError> {
+        self.at_most_once(&Anchor::string(ACCESS_TOKEN), ACCESS_TOKEN)?;
+        nonempty(
+            JsonMember::in_response(self.recv, ACCESS_TOKEN),
+            ACCESS_TOKEN,
+        )
+    }
+
+    /// Both members of `session`'s profile, each refused when repeated or
+    /// empty, and a bare id when malformed.
+    fn identity(
+        &self,
+        session: &IdentitySession,
+    ) -> Result<IdentityMembers, LayoutError> {
+        let (id_field, handle_field) = (session.id_field, session.handle_field);
+        let id = match session.id_shape {
+            IdShape::JsonString => {
+                self.at_most_once(&Anchor::string(id_field), id_field)?;
+                JsonMember::in_response(self.recv, id_field)
+            }
+            IdShape::JsonInteger => {
+                self.at_most_once(&Anchor::integer(id_field), id_field)?;
+                JsonMember::bare_in_response(self.recv, id_field).map_err(
+                    |NotBareInteger| LayoutError::NotBareInteger(id_field.into()),
+                )?
+            }
+        };
+        let id = nonempty(id, id_field)?;
+        self.at_most_once(&Anchor::string(handle_field), handle_field)?;
+        let handle = nonempty(
+            JsonMember::in_response(self.recv, handle_field),
+            handle_field,
+        )?;
+        Ok(IdentityMembers { id, handle })
+    }
+}
+
 /// The bearer member in a token response's body, offsets into `recv`.
-/// Refused when empty.
+/// Refused when the response is not one a verifier reads, or the member is
+/// repeated or empty.
 pub fn token_bearer(recv: &[u8]) -> Result<JsonMember, LayoutError> {
-    decodable(recv)?;
-    nonempty(JsonMember::in_response(recv, ACCESS_TOKEN), ACCESS_TOKEN)
+    Response::read(recv)?.bearer()
 }
 
 /// The bearer in an identity request, offsets into `sent`. Refused when empty.
@@ -295,33 +406,24 @@ pub struct IdentityMembers {
 
 impl IdentityMembers {
     /// Both members of `session`'s profile in `recv`, offsets into `recv`.
-    /// Refused when either value is empty, or a bare id is malformed.
+    /// Refused when the response is not one a verifier reads, either member
+    /// is repeated or empty, or a bare id is malformed.
     pub fn in_response(
         recv: &[u8],
         session: &IdentitySession,
     ) -> Result<Self, LayoutError> {
-        decodable(recv)?;
-        let (id_field, handle_field) = (session.id_field, session.handle_field);
-        let id = match session.id_shape {
-            IdShape::JsonString => JsonMember::in_response(recv, id_field),
-            IdShape::JsonInteger => JsonMember::bare_in_response(recv, id_field)
-                .map_err(|NotBareInteger| LayoutError::NotBareInteger(id_field.into()))?,
-        };
-        let id = nonempty(id, id_field)?;
-        let handle = nonempty(JsonMember::in_response(recv, handle_field), handle_field)?;
-        Ok(Self { id, handle })
+        Response::read(recv)?.identity(session)
     }
 }
 
-/// Refuse a body whose chunked framing does not decode, so it is not reported
-/// as a missing member.
-fn decodable(recv: &[u8]) -> Result<(), LayoutError> {
-    extract_response_body(recv).map(|_| ()).map_err(|e| {
-        LayoutError::UndecodableBody(match e {
+/// A body that does not decode, named so rather than as a missing member.
+impl From<Error> for LayoutError {
+    fn from(error: Error) -> Self {
+        Self::UndecodableBody(match error {
             Error::Transcript { detail } => detail,
             other => other.to_string(),
         })
-    })
+    }
 }
 
 /// `found`, unless it is absent or its value is empty.
@@ -396,12 +498,10 @@ mod tests {
             let recv = recv.as_bytes();
             let layout = Layout::token_response(recv).unwrap();
             assert!(tiles(&layout, recv.len()));
-            assert_eq!(&recv[layout.reveal[0].clone()], prefix.as_bytes());
-            assert_eq!(
-                &recv[layout.reveal[0].end..layout.reveal[1].start],
-                b"SECRET"
-            );
-            assert_eq!(&recv[layout.reveal[1].clone()], b"\"");
+            let anchors = layout.anchors(recv);
+            assert_eq!(&recv[anchors[0].clone()], prefix.as_bytes());
+            assert_eq!(&recv[anchors[0].end..anchors[1].start], b"SECRET");
+            assert_eq!(&recv[anchors[1].clone()], b"\"");
         }
     }
 
@@ -475,12 +575,7 @@ mod tests {
         )
         .as_bytes();
         let l = Layout::token_response(recv).unwrap();
-        let revealed: Vec<u8> = l
-            .reveal
-            .iter()
-            .flat_map(|r| recv[r.clone()].to_vec())
-            .collect();
-        assert_eq!(revealed, br#""access_token":"""#.to_vec());
+        assert_eq!(l.revealed(recv).concat(), br#""access_token":"""#.to_vec());
         // The committed run is the bearer in the BODY, not the decoy.
         let committed = l.commit.iter().find(|r| r.len() == 4).unwrap();
         assert_eq!(&recv[committed.clone()], b"real");
@@ -604,11 +699,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\n\r\n{\"token_type\":\"bearer\",\"access_token\":\"SECRETBEARER\"}";
         let l = Layout::token_response(recv).unwrap();
         assert!(tiles(&l, recv.len()));
-        assert_eq!(
-            recv[l.reveal[0].clone()].to_vec(),
-            b"\"access_token\":\"".to_vec()
-        );
-        assert_eq!(recv[l.reveal[1].clone()].to_vec(), b"\"".to_vec());
+        assert_eq!(l.revealed(recv), [&b"\"access_token\":\""[..], b"\""]);
         // The bearer is committed, between the two anchors.
         assert!(l.commit.iter().any(|c| recv[c.clone()] == *b"SECRETBEARER"));
     }
@@ -673,9 +764,24 @@ mod tests {
         );
     }
 
-    /// The revealed bytes, in offset order.
-    fn revealed<'a>(l: &Layout, recv: &'a [u8]) -> Vec<&'a [u8]> {
-        l.reveal.iter().map(|r| &recv[r.clone()]).collect()
+    impl Layout {
+        /// A response layout's reveals after its frame, the status line and
+        /// the head boundary, which every response layout reveals first.
+        pub(crate) fn anchors(&self, recv: &[u8]) -> &[Range<usize>] {
+            let (frame, anchors) = self.reveal.split_at(2);
+            assert_eq!(&recv[frame[0].clone()], STATUS_LINE);
+            assert_eq!(&recv[frame[1].clone()], HEAD_BOUNDARY);
+            anchors
+        }
+
+        /// A response layout's revealed bytes after its frame, in offset
+        /// order.
+        pub(crate) fn revealed<'a>(&self, recv: &'a [u8]) -> Vec<&'a [u8]> {
+            self.anchors(recv)
+                .iter()
+                .map(|r| &recv[r.clone()])
+                .collect()
+        }
     }
 
     /// The committed bytes, in offset order.
@@ -689,7 +795,7 @@ mod tests {
         let l = Layout::identity_response(recv, &x_identity()).unwrap();
         assert!(tiles(&l, recv.len()));
         assert_eq!(
-            revealed(&l, recv),
+            l.revealed(recv),
             [&b"\"id\":\""[..], b"\"", b"\"username\":\"", b"\""]
         );
         // Each value is its own commitment, exactly as the wire carries it.
@@ -728,7 +834,7 @@ mod tests {
         let l = Layout::identity_response(recv, &github_identity()).unwrap();
         assert!(tiles(&l, recv.len()));
         assert_eq!(
-            revealed(&l, recv),
+            l.revealed(recv),
             [&b"\"login\":\""[..], b"\"", b"\"id\":", b","]
         );
         let hidden = committed(&l, recv);
@@ -745,7 +851,7 @@ mod tests {
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"login\":\"octocat\",\"id\":583231}";
         let l = Layout::identity_response(recv, &github_identity()).unwrap();
         assert!(tiles(&l, recv.len()));
-        assert_eq!(revealed(&l, recv)[2..], [&b"\"id\":"[..], b"}"]);
+        assert_eq!(l.revealed(recv)[2..], [&b"\"id\":"[..], b"}"]);
     }
 
     #[test]
@@ -806,7 +912,7 @@ mod tests {
         let l = Layout::identity_response(recv, &x_identity()).unwrap();
         assert!(tiles(&l, recv.len()));
         assert_eq!(
-            revealed(&l, recv),
+            l.revealed(recv),
             [&b"\"username\":\""[..], b"\"", b"\"id\":\"", b"\""]
         );
     }
@@ -827,27 +933,60 @@ mod tests {
         }
     }
 
-    /// A duplicate member stays committed and undetected; ASM-PROV-06 assumes
-    /// the platform never emits one.
+    /// A second member the verifier would read as the first is refused, not
+    /// committed beside it.
     #[test]
-    fn a_response_naming_a_member_twice_reveals_only_one() {
-        let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\",\"username\":\"victim\",\"username\":\"alice\"}";
-        let l = Layout::identity_response(recv, &x_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
-        let revealed: usize = l
-            .reveal
-            .iter()
-            .map(|r| {
-                recv[r.clone()]
-                    .windows(11)
-                    .filter(|w| *w == b"\"username\":")
-                    .count()
-            })
-            .sum();
-        assert_eq!(revealed, 1, "the second member is committed, not revealed");
-        // And the anchors frame the first one.
-        let members = IdentityMembers::in_response(recv, &x_identity()).unwrap();
-        assert_eq!(&recv[members.handle.value], b"victim");
+    fn a_response_naming_a_member_twice_is_refused() {
+        let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\",\"username\":\"first\",\"username\":\"second\"}";
+        let twice = Some(LayoutError::RepeatedField("username".into(), 2));
+        assert_eq!(Layout::identity_response(recv, &x_identity()).err(), twice);
+        assert_eq!(
+            IdentityMembers::in_response(recv, &x_identity()).err(),
+            twice
+        );
+    }
+
+    /// X's id is counted by `"id":"`, as the verifier counts it: a nested
+    /// string id is a repeat, and a nested bare one is not.
+    #[test]
+    fn x_s_string_id_is_counted_by_its_own_anchor() {
+        let with = |nested: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\n\r\n{{\"data\":{{\"id\":\"7\",\"username\":\"alice\",\"pinned\":{nested}}}}}"
+            )
+            .into_bytes()
+        };
+        assert_eq!(
+            IdentityMembers::in_response(&with(r#"{"id":"2"}"#), &x_identity()).err(),
+            Some(LayoutError::RepeatedField("id".into(), 2))
+        );
+        let bare = with(r#"{"id":5}"#);
+        let members = IdentityMembers::in_response(&bare, &x_identity()).unwrap();
+        assert_eq!(&bare[members.id.value], b"7");
+    }
+
+    /// The X responses of libID-contracts' `response-framing.json` (PR 164),
+    /// read over the whole body: a second string id anywhere is refused, and
+    /// an escaped, spaced or bare one is not a second. Its first two cases
+    /// differ only in what they reveal, so their body is one.
+    #[test]
+    fn x_framing_cases_read_as_the_contracts_fixture_says() {
+        let nested: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"data\":{\"id\":\"2244994945\",\"pinned\":{\"id\":\"999\"},\"username\":\"Alice_1\"}}";
+        assert_eq!(
+            IdentityMembers::in_response(nested, &x_identity()).err(),
+            Some(LayoutError::RepeatedField("id".into(), 2))
+        );
+        let accepted = [
+            r#"{"data":{"description":"say \"id\":\"999\"","id":"2244994945","username":"Alice_1"}}"#,
+            r#"{"data":{"id" : "2244994945", "username" : "Alice_1"}}"#,
+            r#"{"data":{"pinned":{"id":5},"id":"2244994945","username":"Alice_1"}}"#,
+        ];
+        for body in accepted {
+            let recv = format!("HTTP/1.1 200 OK\r\n\r\n{body}").into_bytes();
+            let members = IdentityMembers::in_response(&recv, &x_identity()).expect(body);
+            assert_eq!(&recv[members.id.value], b"2244994945", "{body}");
+            assert_eq!(&recv[members.handle.value], b"Alice_1", "{body}");
+        }
     }
 
     #[test]
@@ -864,6 +1003,16 @@ mod tests {
             .reveal
             .contains(&(members.id.value.end..members.id.member.end)));
         assert_eq!(&recv[members.id.value.end..members.id.member.end], b" ,");
+    }
+
+    /// A response with no head boundary is refused as having no head.
+    #[test]
+    fn a_response_without_a_head_is_refused() {
+        let recv: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n{}";
+        assert_eq!(
+            Layout::identity_response(recv, &x_identity()).err(),
+            Some(LayoutError::UndecodableBody("no response head".into()))
+        );
     }
 
     #[test]
@@ -884,6 +1033,7 @@ mod tables {
         IdentityMembers,
         Layout,
         LayoutError,
+        SHOWN_STATUS,
     };
 
     /// The ceremony profiles and the identity platform table name the same
@@ -920,13 +1070,8 @@ mod tables {
             &profiles::GITHUB.identity.unwrap(),
         )
         .unwrap();
-        let revealed: Vec<&[u8]> = layout
-            .reveal
-            .iter()
-            .map(|range| &recv.as_bytes()[range.clone()])
-            .collect();
         assert_eq!(
-            revealed,
+            layout.revealed(recv.as_bytes()),
             [&b"\"login\": \""[..], b"\"", b"\"id\": ", b","],
             "the anchors carry the whitespace at its offsets"
         );
@@ -951,27 +1096,22 @@ mod tables {
         );
     }
 
-    /// A nested string `id` before the top-level bare one is passed over.
+    /// A nested `id` anywhere in the body, string or bare, is a second
+    /// `"id":` the verifier counts, so the response is refused.
     #[test]
-    fn a_nested_string_id_does_not_hide_the_bare_one() {
-        let body = r#"{"plan":{"id":"p"},"login":"octocat","id":583231}"#;
-        let recv = github_response(&format!("content-length: {}", body.len()), body);
-        let members =
-            IdentityMembers::in_response(&recv, &profiles::GITHUB.identity.unwrap())
-                .unwrap();
-        assert_eq!(&recv[members.id.value], b"583231");
-    }
-
-    /// The first bare `id` in document order is the one committed, at any
-    /// depth; GitHub's `/user` puts its own `login` and `id` first.
-    #[test]
-    fn a_nested_bare_id_before_the_top_level_one_is_taken() {
-        let body = r#"{"plan":{"id":7},"login":"octocat","id":583231}"#;
-        let recv = github_response(&format!("content-length: {}", body.len()), body);
-        let members =
-            IdentityMembers::in_response(&recv, &profiles::GITHUB.identity.unwrap())
-                .unwrap();
-        assert_eq!(&recv[members.id.value], b"7");
+    fn a_nested_id_beside_the_top_level_one_is_refused() {
+        for body in [
+            r#"{"plan":{"id":"p"},"login":"octocat","id":583231}"#,
+            r#"{"plan":{"id":7},"login":"octocat","id":583231}"#,
+            r#"{"login":"octocat","id":583231,"plan":{"id" : 7}}"#,
+        ] {
+            let recv = github_response(&format!("content-length: {}", body.len()), body);
+            assert_eq!(
+                IdentityMembers::in_response(&recv, &profiles::GITHUB.identity.unwrap()),
+                Err(LayoutError::RepeatedField("id".into(), 2)),
+                "{body}"
+            );
+        }
     }
 
     /// A chunked body that does not decode says so, not that a field is missing.
@@ -991,5 +1131,139 @@ mod tables {
             token_bearer(&recv),
             Err(LayoutError::UndecodableBody(_))
         ));
+    }
+
+    /// Only a `200` read as HTTP/1.1 is a response the verifier reads; an
+    /// interim `100` before it, an error and an HTTP/1.0 answer are refused
+    /// with their status line.
+    #[test]
+    fn a_response_other_than_http_1_1_200_is_refused() {
+        let unended = [b'x'; 2 * SHOWN_STATUS];
+        assert_eq!(
+            token_bearer(&unended).err(),
+            Some(LayoutError::NotOk("x".repeat(SHOWN_STATUS)))
+        );
+
+        let body = r#"{"login":"octocat","id":583231}"#;
+        for (status, refused) in [
+            ("HTTP/1.1 404 Not Found", "HTTP/1.1 404 Not Found"),
+            (
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK",
+                "HTTP/1.1 100 Continue",
+            ),
+            ("HTTP/1.0 200 OK", "HTTP/1.0 200 OK"),
+        ] {
+            let recv =
+                format!("{status}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let not_ok = Some(LayoutError::NotOk(refused.into()));
+            assert_eq!(
+                IdentityMembers::in_response(
+                    recv.as_bytes(),
+                    &profiles::GITHUB.identity.unwrap()
+                )
+                .err(),
+                not_ok,
+                "{status}"
+            );
+            assert_eq!(token_bearer(recv.as_bytes()).err(), not_ok, "{status}");
+        }
+    }
+
+    /// A transfer coding other than `chunked` alone is refused, whether it
+    /// stacks codings in one header or across two.
+    #[test]
+    fn a_transfer_coding_other_than_chunked_alone_is_refused() {
+        for head in [
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: identity",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+        ] {
+            let recv = github_response(
+                head,
+                "1f\r\n{\"login\":\"octocat\",\"id\":583231}\r\n0\r\n\r\n",
+            );
+            assert!(
+                matches!(
+                    IdentityMembers::in_response(
+                        &recv,
+                        &profiles::GITHUB.identity.unwrap()
+                    ),
+                    Err(LayoutError::UndecodableBody(_))
+                ),
+                "{head}"
+            );
+        }
+    }
+
+    /// A header name followed by whitespace, and chunked beside
+    /// `Content-Length`, are framing RFC 9112 calls invalid or ambiguous.
+    #[test]
+    fn an_invalid_or_ambiguous_framing_is_refused() {
+        for head in [
+            "Transfer-Encoding : chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 31",
+            "Transfer-Encoding: chunked\r\n gzip",
+        ] {
+            let recv = github_response(
+                head,
+                "1f\r\n{\"login\":\"octocat\",\"id\":583231}\r\n0\r\n\r\n",
+            );
+            assert!(
+                matches!(
+                    IdentityMembers::in_response(
+                        &recv,
+                        &profiles::GITHUB.identity.unwrap()
+                    ),
+                    Err(LayoutError::UndecodableBody(_))
+                ),
+                "{head}"
+            );
+        }
+    }
+
+    /// An anchor escaped inside another string is not the anchor: a bio that
+    /// quotes `"id":` leaves the response read.
+    #[test]
+    fn an_escaped_anchor_inside_a_string_is_not_a_second_member() {
+        let body =
+            r#"{"login":"octocat","id":583231,"bio":"my \"id\": 1, \"login\":\"x\""}"#;
+        let recv = github_response(&format!("content-length: {}", body.len()), body);
+        let members =
+            IdentityMembers::in_response(&recv, &profiles::GITHUB.identity.unwrap())
+                .unwrap();
+        assert_eq!(&recv[members.id.value], b"583231");
+        assert_eq!(&recv[members.handle.value], b"octocat");
+    }
+
+    /// A second bearer, however spaced, is refused rather than one committed.
+    #[test]
+    fn a_token_response_naming_the_bearer_twice_is_refused() {
+        for body in [
+            r#"{"access_token":"a","access_token":"b"}"#,
+            r#"{"access_token":"a","x":{"access_token" : "b"}}"#,
+        ] {
+            let recv = github_response(&format!("content-length: {}", body.len()), body);
+            assert_eq!(
+                token_bearer(&recv),
+                Err(LayoutError::RepeatedField("access_token".into(), 2)),
+                "{body}"
+            );
+        }
+    }
+
+    /// The status line without its reason phrase and the head boundary are
+    /// revealed; the reason phrase and the headers stay committed.
+    #[test]
+    fn the_status_line_and_the_head_boundary_are_revealed() {
+        let recv =
+            github_response("content-length: 31", r#"{"login":"octocat","id":583231}"#);
+        let layout =
+            Layout::identity_response(&recv, &profiles::GITHUB.identity.unwrap())
+                .unwrap();
+        assert_eq!(&recv[layout.reveal[0].clone()], b"HTTP/1.1 200 ");
+        assert_eq!(layout.reveal[1].clone(), 35..39);
+        assert_eq!(&recv[layout.reveal[1].clone()], b"\r\n\r\n");
+        assert_eq!(layout.commit[0], 13..35);
+        assert_eq!(layout.revealed(&recv).len(), 4);
     }
 }
