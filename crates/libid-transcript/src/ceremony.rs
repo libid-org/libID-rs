@@ -1202,6 +1202,7 @@ mod tables {
         for head in [
             "Transfer-Encoding : chunked",
             "Transfer-Encoding: chunked\r\nContent-Length: 31",
+            "Transfer-Encoding: chunked\r\n gzip",
         ] {
             let recv = github_response(
                 head,

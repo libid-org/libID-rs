@@ -67,10 +67,15 @@ impl BodyFraming {
     ///
     /// Only `chunked` alone is decoded: any other coding, or `chunked` beside
     /// one, leaves a body whose bytes are not the JSON a verifier reads. A
-    /// header name followed by whitespace, and `Transfer-Encoding` beside
-    /// `Content-Length`, are framing RFC 9112 calls invalid or ambiguous, and
-    /// are refused.
+    /// header name followed by whitespace, a line folded onto the one before
+    /// it, and `Transfer-Encoding` beside `Content-Length`, are framing RFC
+    /// 9112 calls invalid, obsolete or ambiguous, and are refused.
     fn of(recv: &[u8]) -> Result<Self> {
+        if head_lines(recv).any(|line| matches!(recv[line].first(), Some(b' ' | b'\t'))) {
+            return Err(Error::Transcript {
+                detail: "a header line folded onto the one before it".into(),
+            });
+        }
         let spaced = head_lines(recv).any(|line| {
             let line = &recv[line];
             line.iter().position(|&b| b == b':').is_some_and(|colon| {
@@ -202,8 +207,9 @@ impl JsonMember {
     /// The first member named `field` in `body`, offsets into `body`.
     ///
     /// Accepts whitespace only beside the colon, as the on-chain reader
-    /// (`CeremonyAttestation.requireFramedCommitment`) does. A repeated anchor
-    /// is refused by the ceremony's `Response` before this runs.
+    /// (`CeremonyAttestation.requireFramedCommitment`) does. It finds the
+    /// first of several: a caller that needs one checks the count first, as
+    /// the ceremony's `Response` does.
     fn in_body(body: &[u8], field: &str) -> Option<Self> {
         // The key, then `:`, then the value's opening quote, with the
         // whitespace JSON allows on either side of the colon kept inside the
