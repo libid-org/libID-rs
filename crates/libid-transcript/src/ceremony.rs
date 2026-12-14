@@ -8,13 +8,7 @@
 use std::ops::Range;
 
 use crate::{
-    ranges::{
-        extract_response_body,
-        find_first,
-        Anchor,
-        JsonMember,
-        NotBareInteger,
-    },
+    ranges::{extract_response_body, find_first, Anchor, JsonMember, NotBareInteger},
     Error,
 };
 
@@ -184,11 +178,7 @@ fn complement(reveal: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
 /// written again here would be a second copy of values whose whole problem is
 /// that copies drift in silence.
 pub use libid_profiles::{
-    self as profiles,
-    IdShape,
-    IdentitySession,
-    Profile,
-    TokenSession,
+    self as profiles, IdShape, IdentitySession, Profile, TokenSession,
 };
 
 impl Layout {
@@ -959,6 +949,30 @@ mod tests {
         assert_eq!(&bare[members.id.value], b"7");
     }
 
+    /// The X responses of libID-contracts' `response-framing.json` (PR 164),
+    /// read over the whole body: a second string id anywhere is refused, and
+    /// an escaped, spaced or bare one is not a second. Its first two cases
+    /// differ only in what they reveal, so their body is one.
+    #[test]
+    fn x_framing_cases_read_as_the_contracts_fixture_says() {
+        let nested: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"data\":{\"id\":\"2244994945\",\"pinned\":{\"id\":\"999\"},\"username\":\"Alice_1\"}}";
+        assert_eq!(
+            IdentityMembers::in_response(nested, &x_identity()).err(),
+            Some(LayoutError::RepeatedField("id".into(), 2))
+        );
+        let accepted = [
+            r#"{"data":{"description":"say \"id\":\"999\"","id":"2244994945","username":"Alice_1"}}"#,
+            r#"{"data":{"id" : "2244994945", "username" : "Alice_1"}}"#,
+            r#"{"data":{"pinned":{"id":5},"id":"2244994945","username":"Alice_1"}}"#,
+        ];
+        for body in accepted {
+            let recv = format!("HTTP/1.1 200 OK\r\n\r\n{body}").into_bytes();
+            let members = IdentityMembers::in_response(&recv, &x_identity()).expect(body);
+            assert_eq!(&recv[members.id.value], b"2244994945", "{body}");
+            assert_eq!(&recv[members.handle.value], b"Alice_1", "{body}");
+        }
+    }
+
     #[test]
     fn a_github_id_s_value_is_the_digits_without_the_whitespace_before_the_comma() {
         // The whitespace before `,` is revealed with the terminator.
@@ -987,13 +1001,7 @@ mod tests {
 
 #[cfg(test)]
 mod tables {
-    use super::{
-        profiles,
-        token_bearer,
-        IdentityMembers,
-        Layout,
-        LayoutError,
-    };
+    use super::{profiles, token_bearer, IdentityMembers, Layout, LayoutError};
 
     /// The ceremony profiles and the identity platform table name the same
     /// platforms.
