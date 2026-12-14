@@ -11,6 +11,22 @@ use crate::{
     Result,
 };
 
+/// The header lines of the head in raw TLS data, after its start line and
+/// without their `\r\n`, in order.
+fn head_lines(data: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let head_end = find_first(data, b"\r\n\r\n").unwrap_or(data.len());
+    let first = find_first(data, b"\r\n").and_then(|at| at.checked_add(2));
+    core::iter::successors(
+        first
+            .filter(|&start| start < head_end)
+            .map(|start| start..line_end(data, start, head_end)),
+        move |line| {
+            let start = line.end.checked_add(2).filter(|&start| start < head_end)?;
+            Some(start..line_end(data, start, head_end))
+        },
+    )
+}
+
 /// The byte ranges of every value of an HTTP header in raw TLS data: each
 /// head line whose name matches, case-insensitively, its value without the
 /// spaces and tabs HTTP allows around it (RFC 9112 section 5), in order.
@@ -18,18 +34,7 @@ fn header_ranges<'a>(
     data: &'a [u8],
     name: &'a str,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
-    let head_end = find_first(data, b"\r\n\r\n").unwrap_or(data.len());
-    let first = find_first(data, b"\r\n").and_then(|at| at.checked_add(2));
-    let lines = core::iter::successors(
-        first
-            .filter(|&start| start < head_end)
-            .map(|start| (start, line_end(data, start, head_end))),
-        move |&(_, end)| {
-            let start = end.checked_add(2).filter(|&start| start < head_end)?;
-            Some((start, line_end(data, start, head_end)))
-        },
-    );
-    lines.filter_map(move |(start, end)| {
+    head_lines(data).filter_map(move |Range { start, end }| {
         let line = &data[start..end];
         let colon = line.iter().position(|&b| b == b':')?;
         if !line[..colon].eq_ignore_ascii_case(name.as_bytes()) {
@@ -61,8 +66,35 @@ impl BodyFraming {
     /// The framing every `Transfer-Encoding` header of `recv` names together.
     ///
     /// Only `chunked` alone is decoded: any other coding, or `chunked` beside
-    /// one, leaves a body whose bytes are not the JSON a verifier reads.
+    /// one, leaves a body whose bytes are not the JSON a verifier reads. A
+    /// header name followed by whitespace, and `Transfer-Encoding` beside
+    /// `Content-Length`, are framing RFC 9112 calls invalid or ambiguous, and
+    /// are refused.
     fn of(recv: &[u8]) -> Result<Self> {
+        let spaced = head_lines(recv).any(|line| {
+            let line = &recv[line];
+            line.iter().position(|&b| b == b':').is_some_and(|colon| {
+                line[..colon].ends_with(b" ") || line[..colon].ends_with(b"\t")
+            })
+        });
+        if spaced {
+            return Err(Error::Transcript {
+                detail: "a header name followed by whitespace".into(),
+            });
+        }
+        let framing = Self::coded(recv)?;
+        if framing == Self::Chunked
+            && header_ranges(recv, "Content-Length").next().is_some()
+        {
+            return Err(Error::Transcript {
+                detail: "`Transfer-Encoding` beside `Content-Length`".into(),
+            });
+        }
+        Ok(framing)
+    }
+
+    /// The framing the `Transfer-Encoding` headers name alone.
+    fn coded(recv: &[u8]) -> Result<Self> {
         let mut codings = header_ranges(recv, "Transfer-Encoding")
             .flat_map(|range| recv[range].split(|&b| b == b','))
             .map(|coding| coding.trim_ascii());
@@ -170,8 +202,8 @@ impl JsonMember {
     /// The first member named `field` in `body`, offsets into `body`.
     ///
     /// Accepts whitespace only beside the colon, as the on-chain reader
-    /// (`CeremonyAttestation.requireFramedCommitment`) does. Uniqueness is
-    /// left to the layout.
+    /// (`CeremonyAttestation.requireFramedCommitment`) does. A repeated anchor
+    /// is refused by the ceremony's `Response` before this runs.
     fn in_body(body: &[u8], field: &str) -> Option<Self> {
         // The key, then `:`, then the value's opening quote, with the
         // whitespace JSON allows on either side of the colon kept inside the
@@ -203,8 +235,9 @@ impl JsonMember {
     /// The bare integer member named `field` in `body`: `member` runs through
     /// the `,` or `}` closing the number, `value` is the digits alone.
     /// Reads digits, then the terminator, as `requireFramedInteger` does.
-    /// A key of another shape is passed over, as the quoted scan does. The
-    /// first bare-shaped member in document order wins, at any nesting depth.
+    /// A key of another shape is passed over, as the quoted scan does. This
+    /// returns the first bare-shaped member in document order; the ceremony's
+    /// `Response` refuses a body holding the anchor more than once.
     fn bare_in_body(body: &[u8], field: &str) -> Option<Self> {
         let mut from = 0;
         loop {
@@ -488,10 +521,9 @@ mod tests {
     }
 
     #[test]
-    fn a_second_member_is_left_for_the_layout_to_commit() {
-        // Not refused here: the reader's uniqueness rule is over the bytes it
-        // was shown, and the layout is what decides those. `identity_response`
-        // reveals this one's anchors and commits the rest, so the reader sees one.
+    fn the_locator_returns_the_first_of_two_members() {
+        // The locator only finds a member; the ceremony's `Response` counts
+        // the anchor over the whole body and refuses this body.
         let body = br#"{"login":"octocat","user":{"login":"impostor"}}"#;
         let range = member(body, "login").unwrap();
         assert_eq!(&body[range], br#""login":"octocat""#);
