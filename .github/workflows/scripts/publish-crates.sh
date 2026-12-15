@@ -39,9 +39,9 @@ plan="${3:?$usage}"
 cargo="${CARGO_BIN:-cargo}"
 index="${CRATES_INDEX_URL:-https://index.crates.io}"
 
-# Dependency order: crypto has no intra-workspace deps; transcript is
-# standalone; ceremony depends on crypto; signer dev-depends on crypto.
-CRATES=(libid-crypto libid-transcript libid-ceremony libid-signer)
+# Dependency order: crypto has no intra-workspace deps; transcript and limits
+# are standalone; ceremony depends on crypto; signer dev-depends on crypto.
+CRATES=(libid-crypto libid-transcript libid-ceremony libid-signer libid-limits)
 
 # Sparse-index path for a crate name (all our names are >= 4 chars).
 index_path() {
