@@ -95,7 +95,8 @@ run "http://127.0.0.1:$port" >/dev/null || fail "absent: the run failed"
 expected="publish --no-verify --locked -p libid-crypto
 publish --no-verify --locked -p libid-transcript
 publish --no-verify --locked -p libid-ceremony
-publish --no-verify --locked -p libid-signer"
+publish --no-verify --locked -p libid-signer
+publish --no-verify --locked -p libid-limits"
 [[ "$(cat "$work/publish.log")" == "$expected" ]] || fail "absent: published $(cat "$work/publish.log")"
 echo "ok: absent versions publish with --no-verify --locked in dependency order"
 
@@ -104,7 +105,8 @@ entry libid-crypto "$version" "$(local_sum libid-crypto)"
 entry libid-transcript "$version" "$(local_sum libid-transcript)"
 run "http://127.0.0.1:$port" >/dev/null || fail "equal: the run failed"
 expected="publish --no-verify --locked -p libid-ceremony
-publish --no-verify --locked -p libid-signer"
+publish --no-verify --locked -p libid-signer
+publish --no-verify --locked -p libid-limits"
 [[ "$(cat "$work/publish.log")" == "$expected" ]] || fail "equal: published $(cat "$work/publish.log")"
 echo "ok: a version on the index with the same bytes is skipped"
 
