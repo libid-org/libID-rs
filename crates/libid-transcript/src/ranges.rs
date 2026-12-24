@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use httparse::Status;
+
 use crate::{
     Error,
     Result,
@@ -84,10 +86,8 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
     let mut rest = raw;
     loop {
         let (header_len, size) = match httparse::parse_chunk_size(rest) {
-            Ok(httparse::Status::Complete(v)) => v,
-            Ok(httparse::Status::Partial) => {
-                return Err(bad("ends inside a chunk header"))
-            }
+            Ok(Status::Complete(v)) => v,
+            Ok(Status::Partial) => return Err(bad("ends inside a chunk header")),
             Err(_) => return Err(bad("chunk size is not hexadecimal")),
         };
         if size == 0 {
