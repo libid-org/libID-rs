@@ -76,3 +76,22 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing = "0.1"
 webpki-root-certs = "1.0"
+
+[workspace.lints.clippy]
+absolute_paths = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+fn_params_excessive_bools = "deny"
+ignore_without_reason = "deny"
+implicit_clone = "deny"
+match_wild_err_arm = "deny"
+redundant_clone = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_imports = "deny"
+
+[workspace.lints.rust]
+redundant_imports = "deny"
+unsafe_code = "forbid"
+unused_qualifications = "deny"
