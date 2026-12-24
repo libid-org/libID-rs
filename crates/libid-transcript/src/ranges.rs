@@ -318,7 +318,7 @@ mod tests {
     }
 
     fn header<'a>(data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        super::find_header_range(data, name).map(|r| &data[r])
+        find_header_range(data, name).map(|r| &data[r])
     }
 
     #[test]
@@ -367,7 +367,7 @@ mod tests {
     fn a_malformed_chunk_size_is_an_error_not_a_short_body() {
         let recv = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
 5\r\nhello\r\nzz\r\nworld\r\n0\r\n\r\n";
-        assert!(super::extract_response_body(recv).is_err());
+        assert!(extract_response_body(recv).is_err());
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         // The size says 20 bytes and 5 follow.
         let recv = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
 14\r\nhello";
-        assert!(super::extract_response_body(recv).is_err());
+        assert!(extract_response_body(recv).is_err());
     }
 
     use super::*;
@@ -618,7 +618,7 @@ mod tests {
         let recv = b"HTTP/1.1 200 OK\r\n\r\n{\"access_token\":\"\"}";
         let found = JsonMember::in_response(recv, "access_token").unwrap();
         assert!(found.value.is_empty());
-        assert_eq!(&recv[found.member.clone()], b"\"access_token\":\"\"");
+        assert_eq!(&recv[found.member], b"\"access_token\":\"\"");
     }
 
     #[test]
