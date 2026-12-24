@@ -264,7 +264,7 @@ mod tests {
     /// to account for the signed length exactly. That is its rule to enforce,
     /// not ours -- but a layout that cannot satisfy it produces attestations no
     /// verifier accepts, so it is worth asserting here on the way out.
-    fn assert_tiles(block: &libid_transcript::DirectionBlock, length: u32) {
+    fn assert_tiles(block: &DirectionBlock, length: u32) {
         let mut spans: Vec<(u32, u32)> = block
             .revealed
             .iter()
@@ -294,7 +294,6 @@ mod tests {
         transcript::{
             hash::PlaintextHash,
             Transcript,
-            TranscriptCommitment,
         },
     };
 

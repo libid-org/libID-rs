@@ -208,8 +208,7 @@ fn build(
     session: &str,
     sent: &[u8],
     recv: &[u8],
-    sl: &Layout,
-    rl: &Layout,
+    (sl, rl): (&Layout, &Layout),
     authority: &str,
 ) -> Held {
     let transcript = Transcript::new(sent, recv);
@@ -389,8 +388,10 @@ async fn main() {
         "x token",
         &sent,
         &recv,
-        &Layout::token_request(&sent).expect("token request layout"),
-        &Layout::token_response(&recv).expect("x token response layout"),
+        (
+            &Layout::token_request(&sent).expect("token request layout"),
+            &Layout::token_response(&recv).expect("x token response layout"),
+        ),
         "api.x.com",
     );
 
@@ -421,9 +422,11 @@ async fn main() {
         "x identity",
         &sent,
         &recv,
-        &Layout::identity_request(&sent).expect("x identity layout"),
-        &Layout::identity_response(&recv, &x.identity.unwrap())
-            .expect("x identity response layout"),
+        (
+            &Layout::identity_request(&sent).expect("x identity layout"),
+            &Layout::identity_response(&recv, &x.identity.unwrap())
+                .expect("x identity response layout"),
+        ),
         "api.x.com",
     );
     write_sorted(
@@ -479,8 +482,10 @@ async fn main() {
         "github token",
         &sent,
         &recv,
-        &Layout::token_request(&sent).expect("token request layout"),
-        &Layout::token_response(&recv).expect("github token response layout"),
+        (
+            &Layout::token_request(&sent).expect("token request layout"),
+            &Layout::token_response(&recv).expect("github token response layout"),
+        ),
         "github.com",
     );
 
@@ -518,9 +523,11 @@ async fn main() {
         "github identity",
         &sent,
         &recv,
-        &Layout::identity_request(&sent).expect("github identity layout"),
-        &Layout::identity_response(&recv, &github.identity.unwrap())
-            .expect("github identity response layout"),
+        (
+            &Layout::identity_request(&sent).expect("github identity layout"),
+            &Layout::identity_response(&recv, &github.identity.unwrap())
+                .expect("github identity response layout"),
+        ),
         "api.github.com",
     );
     write_sorted(
