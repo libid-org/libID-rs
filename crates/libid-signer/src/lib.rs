@@ -25,6 +25,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    time::Duration,
 };
 
 use alloy::{
@@ -41,6 +42,34 @@ use alloy::{
         Signer,
     },
 };
+use aws_config::{
+    timeout::TimeoutConfig,
+    BehaviorVersion,
+    ConfigLoader,
+};
+use aws_sdk_kms::Client;
+
+/// How long KMS may take to answer one call, its retries included. A healthy
+/// one answers well within a second.
+const KMS_ANSWER: Duration = Duration::from_secs(15);
+
+/// How long one try of a call may take, so a lost answer leaves time for
+/// another try.
+const KMS_TRY: Duration = Duration::from_secs(5);
+
+/// The AWS settings KMS is called with. The region comes from the ambient chain
+/// (AWS_REGION, profile, IRSA/IMDS).
+fn aws() -> ConfigLoader {
+    // An explicit behaviour version, so an SDK upgrade cannot silently change
+    // retry semantics underneath a deploy. Its own timeouts end with the
+    // connect: an answer that never comes would hold the caller for ever.
+    aws_config::defaults(BehaviorVersion::latest()).timeout_config(
+        TimeoutConfig::builder()
+            .operation_timeout(KMS_ANSWER)
+            .operation_attempt_timeout(KMS_TRY)
+            .build(),
+    )
+}
 
 /// Errors from signer configuration and construction.
 #[derive(Debug, thiserror::Error)]
@@ -271,14 +300,7 @@ impl SignerSource {
                 Ok(ManagedSigner::Local(signer))
             }
             Self::Kms(key_id) => {
-                // `from_env()` is deprecated; `defaults()` requires an explicit
-                // behaviour version so an SDK upgrade cannot silently change
-                // retry/timeout semantics underneath a deploy. Region comes
-                // from the ambient chain (AWS_REGION, profile, IRSA/IMDS).
-                let cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                    .load()
-                    .await;
-                let client = aws_sdk_kms::Client::new(&cfg);
+                let client = Client::new(&aws().load().await);
 
                 // Fetch the public key ourselves before handing the client to
                 // AwsSigner: a notary serves its uncompressed public key over
@@ -482,7 +504,47 @@ impl ManagedSigner {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future,
+        sync::{
+            atomic::{
+                AtomicUsize,
+                Ordering,
+            },
+            Arc,
+        },
+    };
+
+    use aws_sdk_kms::config::{
+        Credentials,
+        Region,
+    };
+    use aws_smithy_runtime_api::client::{
+        http::{
+            http_client_fn,
+            HttpConnector,
+            HttpConnectorFuture,
+            SharedHttpConnector,
+        },
+        orchestrator::HttpRequest,
+    };
+    use tokio::time::{
+        timeout,
+        Instant,
+    };
+
     use super::*;
+
+    /// A KMS that takes each request and never answers; it counts them.
+    #[derive(Clone, Debug, Default)]
+    struct Silent(Arc<AtomicUsize>);
+
+    impl HttpConnector for Silent {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            HttpConnectorFuture::new(future::pending())
+        }
+    }
 
     // The canonical anvil account #0 key, used across the local rehearsal
     // scripts. Public test material, not a secret.
@@ -656,6 +718,32 @@ mod tests {
             err.assert_quotes_nothing_of(&key);
             assert!(!err.to_string().contains('#'), "{err}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kms_that_never_answers_fails_the_call() {
+        let silent = Silent::default();
+        let kms = SharedHttpConnector::new(silent.clone());
+        let config = aws()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .http_client(http_client_fn(move |_, _| kms.clone()))
+            .load()
+            .await;
+        let asked = Instant::now();
+        let answer = Client::new(&config)
+            .get_public_key()
+            .key_id("alias/key")
+            .send();
+        timeout(KMS_ANSWER * 2, answer)
+            .await
+            .expect("the call ends by itself")
+            .expect_err("nobody answered");
+        assert!(asked.elapsed() <= KMS_ANSWER + Duration::from_secs(1));
+        assert!(
+            silent.0.load(Ordering::Relaxed) > 1,
+            "a lost answer is asked for again"
+        );
     }
 
     #[test]
