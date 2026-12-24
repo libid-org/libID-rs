@@ -29,7 +29,11 @@ use http_body_util::{
     BodyExt,
     Full,
 };
-use hyper::body::Bytes;
+use hyper::{
+    body::Bytes,
+    client::conn::http1,
+    http::uri::Parts,
+};
 use hyper_util::rt::TokioIo;
 use libid_crypto::{
     hex_to_signing_key,
@@ -57,6 +61,7 @@ use serde::Serialize;
 use tlsn::{
     config::prove::ProveConfig,
     hash::{
+        HashAlgId,
         HashAlgorithm,
         Sha256,
         TypedHash,
@@ -71,6 +76,7 @@ use tlsn::{
     },
 };
 use tokio::io::{
+    duplex,
     AsyncReadExt,
     AsyncWriteExt,
 };
@@ -79,7 +85,15 @@ use tokio::io::{
 mod common;
 #[path = "ceremony/witness.rs"]
 mod witness;
-use common::*;
+use common::{
+    code_verifier,
+    hex0x,
+    write_sorted,
+    AttestationJson,
+    Submission,
+    BROWSER_AGENT,
+    NOTARY_KEY,
+};
 use witness::{
     Held,
     Witness,
@@ -93,7 +107,7 @@ const T0: u64 = 1_770_000_000;
 fn origin_form<B>(request: &mut hyper::Request<B>) {
     let target = match request.uri().path_and_query() {
         Some(path) => {
-            let mut parts = hyper::http::uri::Parts::default();
+            let mut parts = Parts::default();
             parts.path_and_query = Some(path.clone());
             hyper::Uri::from_parts(parts).expect("origin-form")
         }
@@ -127,7 +141,7 @@ async fn exchange(
     response: Vec<u8>,
 ) -> Vec<u8> {
     origin_form(&mut request);
-    let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+    let (client_io, mut server_io) = duplex(1 << 16);
     let server = tokio::spawn(async move {
         let mut sent = Vec::new();
         let mut buf = [0u8; 4096];
@@ -147,10 +161,9 @@ async fn exchange(
         server_io.shutdown().await.expect("shutdown");
         sent
     });
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(client_io))
-            .await
-            .expect("handshake");
+    let (mut sender, connection) = http1::handshake(TokioIo::new(client_io))
+        .await
+        .expect("handshake");
     let connection = tokio::spawn(connection);
     let answer = sender.send_request(request).await.expect("send");
     assert_eq!(answer.status(), 200);
@@ -203,7 +216,7 @@ fn build(
 
     let mut commits = TranscriptCommitConfig::builder(&transcript);
     commits.default_kind(TranscriptCommitmentKind::Hash {
-        alg: tlsn::hash::HashAlgId::SHA256,
+        alg: HashAlgId::SHA256,
     });
     for range in &sl.commit {
         commits.commit_sent(range).expect("sent commitment");
@@ -266,7 +279,7 @@ fn build(
                 direction: direction.to_owned(),
                 idx: idx.clone(),
                 hash: TypedHash {
-                    alg: tlsn::hash::HashAlgId::SHA256,
+                    alg: HashAlgId::SHA256,
                     value,
                 },
             })

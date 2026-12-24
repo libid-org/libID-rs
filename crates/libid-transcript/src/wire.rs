@@ -91,6 +91,7 @@ pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> R
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
+    use tokio::io::duplex;
 
     use super::*;
 
@@ -103,7 +104,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip() {
-        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let (mut a, mut b) = duplex(64 * 1024);
         let msg = Ping {
             seq: 7,
             payload: vec![0, 1, 2, 255],
@@ -119,7 +120,7 @@ mod tests {
     /// each side, this is exactly the round trip nothing would have checked.
     #[tokio::test]
     async fn the_notary_record_survives_the_wire() {
-        let (mut notary, mut prover) = tokio::io::duplex(64 * 1024);
+        let (mut notary, mut prover) = duplex(64 * 1024);
         let sent = AttestationWire {
             attested_data: vec![0xde, 0xad, 0xbe, 0xef],
             notary_signature: vec![7u8; 65],
@@ -147,7 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip_sequence_preserves_framing() {
-        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let (mut a, mut b) = duplex(64 * 1024);
         for seq in 0..3u32 {
             let msg = Ping {
                 seq,
@@ -164,7 +165,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_length_prefix_is_rejected() {
-        let (mut a, mut b) = tokio::io::duplex(1024);
+        let (mut a, mut b) = duplex(1024);
         // 11 MB claimed length — must be rejected before any allocation.
         a.write_all(&(11u32 * 1024 * 1024).to_be_bytes())
             .await
@@ -175,7 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn garbage_payload_is_a_json_error() {
-        let (mut a, mut b) = tokio::io::duplex(1024);
+        let (mut a, mut b) = duplex(1024);
         a.write_all(&4u32.to_be_bytes()).await.unwrap();
         a.write_all(b"\xff\xfe\x00\x01").await.unwrap();
         let err = read_msg::<_, Ping>(&mut b).await.unwrap_err();

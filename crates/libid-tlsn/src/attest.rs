@@ -329,7 +329,8 @@ mod tests {
     fn hash32(byte: u8) -> TypedHash {
         TypedHash {
             alg: HashAlgId::SHA256,
-            value: serde_json::from_value(serde_json::json!(vec![byte; 32])).unwrap(),
+            value: serde_json::from_slice(&serde_json::to_vec(&[byte; 32]).unwrap())
+                .unwrap(),
         }
     }
 

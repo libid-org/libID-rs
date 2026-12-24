@@ -6,6 +6,10 @@
 //! assertion names the check it mirrors.
 
 #[path = "../examples/ceremony/common.rs"]
+#[expect(
+    dead_code,
+    reason = "the examples write records with the rest of the module"
+)]
 mod common;
 #[path = "../examples/ceremony/witness.rs"]
 mod witness;
