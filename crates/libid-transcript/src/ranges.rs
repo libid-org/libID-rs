@@ -13,35 +13,108 @@ use crate::{
     Result,
 };
 
-/// Find the byte range of an HTTP header value in raw TLS data: the first
-/// head line whose name matches, case-insensitively, its value without the
-/// spaces and tabs HTTP allows around it (RFC 9112 section 5).
-fn find_header_range(data: &[u8], name: &str) -> Option<Range<usize>> {
+/// The header lines of the head in raw TLS data, after its start line and
+/// without their `\r\n`, in order.
+fn head_lines(data: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
     let head_end = find_first(data, b"\r\n\r\n").unwrap_or(data.len());
-    let mut line_start = find_first(data, b"\r\n")?.checked_add(2)?;
-    while line_start < head_end {
-        let line_end = find_first(&data[line_start..head_end], b"\r\n")
-            .map_or(head_end, |at| line_start + at);
-        let line = &data[line_start..line_end];
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            if line[..colon].eq_ignore_ascii_case(name.as_bytes()) {
-                let ows = |b: &u8| *b == b' ' || *b == b'\t';
-                let value = &line[colon + 1..];
-                let lead = value.iter().take_while(|b| ows(b)).count();
-                let trail = value[lead..].iter().rev().take_while(|b| ows(b)).count();
-                let start = line_start + colon + 1 + lead;
-                return Some(start..line_end - trail);
-            }
-        }
-        line_start = line_end.checked_add(2)?;
-    }
-    None
+    let first = find_first(data, b"\r\n").and_then(|at| at.checked_add(2));
+    core::iter::successors(
+        first
+            .filter(|&start| start < head_end)
+            .map(|start| start..line_end(data, start, head_end)),
+        move |line| {
+            let start = line.end.checked_add(2).filter(|&start| start < head_end)?;
+            Some(start..line_end(data, start, head_end))
+        },
+    )
 }
 
-/// Extract an HTTP header value from raw TLS data.
-fn extract_header(data: &[u8], name: &str) -> Option<String> {
-    find_header_range(data, name)
-        .map(|range| String::from_utf8_lossy(&data[range]).to_string())
+/// The byte ranges of every value of an HTTP header in raw TLS data: each
+/// head line whose name matches, case-insensitively, its value without the
+/// spaces and tabs HTTP allows around it (RFC 9112 section 5), in order.
+fn header_ranges<'a>(
+    data: &'a [u8],
+    name: &'a str,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    head_lines(data).filter_map(move |Range { start, end }| {
+        let line = &data[start..end];
+        let colon = line.iter().position(|&b| b == b':')?;
+        if !line[..colon].eq_ignore_ascii_case(name.as_bytes()) {
+            return None;
+        }
+        let ows = |b: &u8| *b == b' ' || *b == b'\t';
+        let value = &line[colon + 1..];
+        let lead = value.iter().take_while(|b| ows(b)).count();
+        let trail = value[lead..].iter().rev().take_while(|b| ows(b)).count();
+        Some(start + colon + 1 + lead..end - trail)
+    })
+}
+
+/// The end of the head line starting at `start`: its `\r\n`, or `head_end`.
+fn line_end(data: &[u8], start: usize, head_end: usize) -> usize {
+    find_first(&data[start..head_end], b"\r\n").map_or(head_end, |at| start + at)
+}
+
+/// How a response body is framed on the wire (RFC 9112 section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    /// No `Transfer-Encoding`: the body is the bytes after the head.
+    Plain,
+    /// `Transfer-Encoding: chunked`, alone.
+    Chunked,
+}
+
+impl BodyFraming {
+    /// The framing every `Transfer-Encoding` header of `recv` names together.
+    ///
+    /// Only `chunked` alone is decoded: any other coding, or `chunked` beside
+    /// one, leaves a body whose bytes are not the JSON a verifier reads. A
+    /// header name followed by whitespace, a line folded onto the one before
+    /// it, and `Transfer-Encoding` beside `Content-Length`, are framing RFC
+    /// 9112 calls invalid, obsolete or ambiguous, and are refused.
+    fn of(recv: &[u8]) -> Result<Self> {
+        if head_lines(recv).any(|line| matches!(recv[line].first(), Some(b' ' | b'\t'))) {
+            return Err(Error::Transcript {
+                detail: "a header line folded onto the one before it".into(),
+            });
+        }
+        let spaced = head_lines(recv).any(|line| {
+            let line = &recv[line];
+            line.iter().position(|&b| b == b':').is_some_and(|colon| {
+                line[..colon].ends_with(b" ") || line[..colon].ends_with(b"\t")
+            })
+        });
+        if spaced {
+            return Err(Error::Transcript {
+                detail: "a header name followed by whitespace".into(),
+            });
+        }
+        let framing = Self::coded(recv)?;
+        if framing == Self::Chunked
+            && header_ranges(recv, "Content-Length").next().is_some()
+        {
+            return Err(Error::Transcript {
+                detail: "`Transfer-Encoding` beside `Content-Length`".into(),
+            });
+        }
+        Ok(framing)
+    }
+
+    /// The framing the `Transfer-Encoding` headers name alone.
+    fn coded(recv: &[u8]) -> Result<Self> {
+        let mut codings = header_ranges(recv, "Transfer-Encoding")
+            .flat_map(|range| recv[range].split(|&b| b == b','))
+            .map(|coding| coding.trim_ascii());
+        match (codings.next(), codings.next()) {
+            (None, _) => Ok(Self::Plain),
+            (Some(coding), None) if coding.eq_ignore_ascii_case(b"chunked") => {
+                Ok(Self::Chunked)
+            }
+            _ => Err(Error::Transcript {
+                detail: "a transfer coding other than `chunked` alone".into(),
+            }),
+        }
+    }
 }
 
 /// Find the byte range of the HTTP response body in received data.
@@ -53,22 +126,17 @@ fn find_response_body_range(recv: &[u8]) -> Option<Range<usize>> {
         .map(|body_start| body_start..recv.len())
 }
 
-/// Extract and decode the HTTP response body from received TLS data.
-///
-/// Handles both chunked and non-chunked transfer encodings.
+/// Extract and decode the HTTP response body from received TLS data: the
+/// bytes after the head, or their chunks joined under `chunked`.
 pub(crate) fn extract_response_body(recv: &[u8]) -> Result<Vec<u8>> {
     let range = find_response_body_range(recv).ok_or_else(|| Error::Transcript {
         detail: "no response body found".into(),
     })?;
     let raw_body = &recv[range];
-
-    if let Some(te) = extract_header(recv, "Transfer-Encoding") {
-        if te.contains("chunked") {
-            return decode_chunked_body(raw_body);
-        }
+    match BodyFraming::of(recv)? {
+        BodyFraming::Plain => Ok(raw_body.to_vec()),
+        BodyFraming::Chunked => decode_chunked_body(raw_body),
     }
-
-    Ok(raw_body.to_vec())
 }
 
 /// Join a chunked body's chunks.
@@ -139,19 +207,16 @@ impl JsonMember {
     /// The first member named `field` in `body`, offsets into `body`.
     ///
     /// Accepts whitespace only beside the colon, as the on-chain reader
-    /// (`CeremonyAttestation.requireFramedCommitment`) does. Uniqueness is
-    /// left to the layout.
+    /// (`CeremonyAttestation.requireFramedCommitment`) does. It finds the
+    /// first of several: a caller that needs one checks the count first, as
+    /// the ceremony's `Response` does.
     fn in_body(body: &[u8], field: &str) -> Option<Self> {
         // The key, then `:`, then the value's opening quote, with the
         // whitespace JSON allows on either side of the colon kept inside the
         // member -- [`key_and_value`] says why.
         let (start, quote) = key_and_value(body, field, true)?;
         let value = quote.checked_add(1)?;
-        let close = body
-            .get(value..)?
-            .iter()
-            .position(|&b| b == b'"')?
-            .checked_add(value)?;
+        let close = string_end(body, value)?;
         Some(Self {
             // From the opening `"` of the key through the closing `"` of the value.
             member: start..close.checked_add(1)?,
@@ -176,8 +241,9 @@ impl JsonMember {
     /// The bare integer member named `field` in `body`: `member` runs through
     /// the `,` or `}` closing the number, `value` is the digits alone.
     /// Reads digits, then the terminator, as `requireFramedInteger` does.
-    /// A key of another shape is passed over, as the quoted scan does. The
-    /// first bare-shaped member in document order wins, at any nesting depth.
+    /// A key of another shape is passed over, as the quoted scan does. This
+    /// returns the first bare-shaped member in document order; the ceremony's
+    /// `Response` refuses a body holding the anchor more than once.
     fn bare_in_body(body: &[u8], field: &str) -> Option<Self> {
         let mut from = 0;
         loop {
@@ -249,6 +315,56 @@ impl JsonMember {
     }
 }
 
+/// The bytes a verifier frames a member's value with: `"field":"` before a
+/// string, `"field":` before a bare integer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Anchor(Vec<u8>);
+
+impl Anchor {
+    /// The anchor of the string member `field`.
+    pub(crate) fn string(field: &str) -> Self {
+        Self(format!("\"{field}\":\"").into_bytes())
+    }
+
+    /// The anchor of the bare integer member `field`.
+    pub(crate) fn integer(field: &str) -> Self {
+        Self(format!("\"{field}\":").into_bytes())
+    }
+
+    /// How often the anchor occurs in `body` once JSON whitespace beside a
+    /// structural byte is removed, overlaps included: the count the on-chain
+    /// reader (`CeremonyFields.occurrences` over `normalizeJsonBytes`) makes.
+    pub(crate) fn count_in(&self, body: &[u8]) -> usize {
+        normalized(body)
+            .windows(self.0.len())
+            .filter(|window| *window == self.0.as_slice())
+            .count()
+    }
+}
+
+/// `data` without each run of JSON whitespace that follows a kept structural
+/// byte or precedes one, as `CeremonyFields.normalizeJsonBytes` removes it.
+fn normalized(data: &[u8]) -> Vec<u8> {
+    let structural = |b: &u8| matches!(b, b':' | b',' | b'{' | b'}' | b'[' | b']');
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    while let Some(&byte) = data.get(at) {
+        let run_end = skip_json_whitespace(data, at);
+        if run_end == at {
+            out.push(byte);
+            at += 1;
+            continue;
+        }
+        if !(out.last().is_some_and(structural)
+            || data.get(run_end).is_some_and(structural))
+        {
+            out.extend_from_slice(&data[at..run_end]);
+        }
+        at = run_end;
+    }
+    out
+}
+
 /// The first occurrence of `needle`, or nothing.
 pub(crate) fn find_first(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -289,6 +405,19 @@ fn key_and_value(body: &[u8], field: &str, quoted: bool) -> Option<(usize, usize
     }
 }
 
+/// The offset of the `"` closing the JSON string whose contents start at
+/// `from`: a backslash escapes the byte after it, so `\"` stays inside.
+fn string_end(body: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    loop {
+        match body.get(at)? {
+            b'"' => return Some(at),
+            b'\\' => at = at.checked_add(2)?,
+            _ => at = at.checked_add(1)?,
+        }
+    }
+}
+
 /// The raw bytes are the member, and not the member with framing through it.
 ///
 /// A chunked body carries `\r\n<size>\r\n` between chunks, and that framing
@@ -318,7 +447,7 @@ mod tests {
     }
 
     fn header<'a>(data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        find_header_range(data, name).map(|r| &data[r])
+        header_ranges(data, name).next().map(|r| &data[r])
     }
 
     #[test]
@@ -398,11 +527,10 @@ mod tests {
     }
 
     #[test]
-    fn a_second_member_is_left_for_the_layout_to_commit() {
-        // Not refused here: the reader's uniqueness rule is over the bytes it
-        // was shown, and the layout is what decides those. `identity_response`
-        // reveals this one's anchors and commits the rest, so the reader sees one.
-        let body = br#"{"login":"octocat","user":{"login":"impostor"}}"#;
+    fn the_locator_returns_the_first_of_two_members() {
+        // The locator only finds a member; the ceremony's `Response` counts
+        // the anchor over the whole body and refuses this body.
+        let body = br#"{"login":"octocat","user":{"login":"second"}}"#;
         let range = member(body, "login").unwrap();
         assert_eq!(&body[range], br#""login":"octocat""#);
 
@@ -670,5 +798,18 @@ mod tests {
         let recv =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"foo\":\"bar\"}";
         assert!(JsonMember::in_response(recv, "missing").is_none());
+    }
+
+    #[test]
+    fn an_escaped_quote_stays_inside_the_value() {
+        // The value `a"b\` as JSON writes it: an escaped quote, then an
+        // escaped backslash before the closing quote.
+        let recv = [
+            &b"HTTP/1.1 200 OK\r\n\r\n"[..],
+            br#"{"login":"a\"b\\","id":1}"#,
+        ]
+        .concat();
+        let member = JsonMember::in_response(&recv, "login").unwrap();
+        assert_eq!(&recv[member.value], br#"a\"b\\"#);
     }
 }
