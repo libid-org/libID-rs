@@ -13,7 +13,7 @@ record the libID on-chain verifiers check.
 | `libid-transcript` | yes | The tlsn-free half of the MPC-TLS toolkit. HTTP/JSON transcript range math for selective disclosure (header/body/chunked decoding, `"key":"value"` and bare-number member ranges); the per-session ceremony reveal layouts, built from the profile table generated in libid-contracts; the length-prefixed JSON wire protocol notary and prover speak after MPC-TLS closes; the `AttestationWire` type. |
 | `libid-ceremony` | yes | The attested-data record a notary signs: the types a Platform Profile pins, their big-endian fixed-width encoder, and the keccak256 over it that is the only preimage a notary signs. |
 | `libid-signer` | yes | `ManagedSigner` — one signing identity over a local hex key or an AWS KMS key: EIP-191 claim signing (byte-compatible with `libid_crypto::sign_eth_claim`), bare prehash signing (the tlsn `Secp256k1Eth` format), alloy transaction wallets, public-key accessors, and `SignerSource::from_spec` shape-classified key-spec parsing (64-hex → local key; a KMS key id, alias or ARN → KMS; anything else refused without quoting it). |
-| `libid-limits` | from the next release | Per-client limits: fixed-window `<count>/<window>` settings (`2M/1h,15M/24h`) and the windows a moment falls in, with storage left to the caller; and the client a proxied request came from — the rightmost `X-Forwarded-For` entry or `CF-Connecting-IP`, an IPv6 address keyed at its /48, a missing header refused. Minimal deps: `http`, `ipnet`, `forwarded-header-value`, `humantime`, `bytesize`. |
+| `libid-limits` | yes | Per-client limits: fixed-window `<count>/<window>` settings (`2M/1h,15M/24h`) and the windows a moment falls in, with storage left to the caller; and the client a proxied request came from — the rightmost `X-Forwarded-For` entry or `CF-Connecting-IP`, an IPv6 address keyed at its /48, a missing header refused. Minimal deps: `http`, `ipnet`, `forwarded-header-value`, `humantime`, `bytesize`. |
 | `libid-tlsn` | **no — git only** | The MPC-TLS session driver over the upstream `tlsn` crate: `prover_generic` and `verifier` over any async socket, the attested-data record built from what a session was observed to be, WebPKI root store. |
 
 ## The tlsn git-dep caveat
@@ -25,7 +25,7 @@ Consume it as a git dependency:
 
 ```toml
 [dependencies]
-libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.10.0" }
+libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.11.0" }
 ```
 
 The crate split exists precisely so this caveat stays contained: everything
