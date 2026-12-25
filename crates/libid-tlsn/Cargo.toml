@@ -50,3 +50,6 @@ serde_json.workspace = true
 libid-crypto.workspace = true
 hex.workspace = true
 sha2 = "0.10"
+
+[lints]
+workspace = true

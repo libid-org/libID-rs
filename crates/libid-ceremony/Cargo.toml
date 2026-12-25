@@ -14,3 +14,6 @@ libid-transcript.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+
+[lints]
+workspace = true

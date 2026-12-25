@@ -3,6 +3,8 @@
 use http_body_util::BodyExt;
 use hyper::{
     body::Bytes,
+    client::conn::http1,
+    http::uri::Parts,
     StatusCode,
 };
 use hyper_util::rt::TokioIo;
@@ -64,6 +66,7 @@ use tokio::{
         AsyncRead,
         AsyncWrite,
     },
+    net::TcpStream,
     task::{
         JoinError,
         JoinHandle,
@@ -326,7 +329,7 @@ pub struct VerifierResult<T> {
 fn origin_form<B>(request: &mut hyper::Request<B>) -> Result<()> {
     let target = match request.uri().path_and_query() {
         Some(path) => {
-            let mut parts = hyper::http::uri::Parts::default();
+            let mut parts = Parts::default();
             parts.path_and_query = Some(path.clone());
             hyper::Uri::from_parts(parts).map_err(|e| Error::MpcTlsFailed {
                 detail: format!("origin-form request-target: {e}"),
@@ -437,7 +440,7 @@ where
         on_progress(ProverStep::MpcSetupComplete);
 
         info!("Connecting to {} API", api_host);
-        let tcp = tokio::net::TcpStream::connect(format!("{}:443", api_host)).await?;
+        let tcp = TcpStream::connect(format!("{}:443", api_host)).await?;
         let (tls, prover) = prover
             .connect(
                 TlsClientConfig::builder()
@@ -460,12 +463,11 @@ where
         on_progress(ProverStep::TlsHandshakeComplete);
 
         let prover_task = AbortOnDrop::new(tokio::spawn(prover.into_future()));
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tls.compat()))
-                .await
-                .map_err(|e| Error::MpcTlsFailed {
-                    detail: format!("http handshake: {e}"),
-                })?;
+        let (mut sender, conn) = http1::handshake(TokioIo::new(tls.compat()))
+            .await
+            .map_err(|e| Error::MpcTlsFailed {
+                detail: format!("http handshake: {e}"),
+            })?;
         // The HTTP connection task normally finishes with the `Connection: close`
         // exchange; the guard reaps it if the session bails out first.
         let _conn_task = AbortOnDrop::new(tokio::spawn(conn));

@@ -174,7 +174,7 @@ mod tests {
         let sig = sign_eth_claim(&sk, &digest).unwrap();
 
         assert!(recover_eth_claim(&sig[..64], &digest).is_err());
-        let mut bad_v = sig.clone();
+        let mut bad_v = sig;
         // Neither convention: 26 is below the EVM offset and above 0..=3.
         bad_v[64] = 26;
         assert!(recover_eth_claim(&bad_v, &digest).is_err());

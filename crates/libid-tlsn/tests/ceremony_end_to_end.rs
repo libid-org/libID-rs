@@ -6,6 +6,10 @@
 //! assertion names the check it mirrors.
 
 #[path = "../examples/ceremony/common.rs"]
+#[expect(
+    dead_code,
+    reason = "the examples write records with the rest of the module"
+)]
 mod common;
 #[path = "../examples/ceremony/witness.rs"]
 mod witness;
@@ -70,6 +74,9 @@ const GITHUB_TOKEN_RECV: &[u8] =
 const GITHUB_ID_SENT: &[u8] = b"GET /user HTTP/1.1\r\nhost: api.github.com\r\nauthorization: Bearer gho_SECRETBEARER\r\nconnection: close\r\n\r\n";
 const GITHUB_ID_RECV: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\n  \"login\": \"OctoCat\",\n  \"id\": 583231 ,\n  \"node_id\": \"MDQ6VXNlcjU4MzIzMQ==\",\n  \"plan\": \"pro\"\n}";
 
+/// When every session here was attested, in Unix seconds.
+const CREATED_AT: u64 = 1_770_000_000;
+
 /// A distinct, fixed blinder per commitment, so the records reproduce.
 fn blinder(direction: Direction, index: usize) -> [u8; 16] {
     let tag = match direction {
@@ -81,14 +88,7 @@ fn blinder(direction: Direction, index: usize) -> [u8; 16] {
 
 /// A pair of layouts as the session MPC would leave: the transcript, the
 /// prover's openings, and the record built from the [`ObservedSession`].
-fn record(
-    sent: &[u8],
-    recv: &[u8],
-    sl: &Layout,
-    rl: &Layout,
-    authority: &str,
-    created_at: u64,
-) -> Held {
+fn record(sent: &[u8], recv: &[u8], sl: &Layout, rl: &Layout, authority: &str) -> Held {
     let transcript = Transcript::new(sent, recv);
     let partial = transcript.to_partial(
         RangeSet::from(sl.reveal.clone()),
@@ -124,7 +124,7 @@ fn record(
         transcript: &partial,
         authority,
         commitments: &commitments,
-        created_at,
+        created_at: CREATED_AT,
     })
     .expect("the layouts produce an attestable session");
     Held {
@@ -355,15 +355,7 @@ fn the_token_fixtures_carry_the_profile_forms() {
 fn the_token_session_produces_a_record_the_verifier_accepts() {
     let sl = Layout::token_request(TOKEN_SENT).unwrap();
     let rl = Layout::token_response(TOKEN_RECV).unwrap();
-    let data = record(
-        TOKEN_SENT,
-        TOKEN_RECV,
-        &sl,
-        &rl,
-        X_TOKEN_HOST,
-        1_770_000_000,
-    )
-    .record;
+    let data = record(TOKEN_SENT, TOKEN_RECV, &sl, &rl, X_TOKEN_HOST).record;
 
     assert_tiles(&data.sent, data.sent_transcript_length, "token request");
     assert_tiles(
@@ -399,7 +391,7 @@ fn the_token_session_produces_a_record_the_verifier_accepts() {
 fn the_identity_session_produces_a_record_the_verifier_accepts() {
     let sl = Layout::identity_request(ID_SENT).unwrap();
     let rl = Layout::identity_response(ID_RECV, &profiles::X.identity.unwrap()).unwrap();
-    let data = record(ID_SENT, ID_RECV, &sl, &rl, X_ID_HOST, 1_770_000_000).record;
+    let data = record(ID_SENT, ID_RECV, &sl, &rl, X_ID_HOST).record;
 
     assert_tiles(&data.sent, data.sent_transcript_length, "identity request");
     assert_tiles(
@@ -527,7 +519,6 @@ fn the_identity_link_witness_opens_the_records() {
         &Layout::token_request(TOKEN_SENT).unwrap(),
         &Layout::token_response(TOKEN_RECV).unwrap(),
         X_TOKEN_HOST,
-        1_770_000_000,
     );
     let x_identity = record(
         ID_SENT,
@@ -535,7 +526,6 @@ fn the_identity_link_witness_opens_the_records() {
         &Layout::identity_request(ID_SENT).unwrap(),
         &Layout::identity_response(ID_RECV, &profiles::X.identity.unwrap()).unwrap(),
         X_ID_HOST,
-        1_770_000_000,
     );
     assert_the_witness_opens_the_record(&profiles::X, &x_token, &x_identity);
 
@@ -545,7 +535,6 @@ fn the_identity_link_witness_opens_the_records() {
         &Layout::token_request(GITHUB_TOKEN_SENT).unwrap(),
         &Layout::token_response(GITHUB_TOKEN_RECV).unwrap(),
         GITHUB_TOKEN_HOST,
-        1_770_000_000,
     );
     let github_identity = record(
         GITHUB_ID_SENT,
@@ -554,7 +543,6 @@ fn the_identity_link_witness_opens_the_records() {
         &Layout::identity_response(GITHUB_ID_RECV, &profiles::GITHUB.identity.unwrap())
             .unwrap(),
         GITHUB_ID_HOST,
-        1_770_000_000,
     );
     assert_the_witness_opens_the_record(
         &profiles::GITHUB,
@@ -598,7 +586,7 @@ fn both_sessions_encode_and_carry_their_own_lengths() {
             X_ID_HOST,
         ),
     ] {
-        let data = record(sent, recv, &sl, &rl, authority, 1_770_000_000).record;
+        let data = record(sent, recv, &sl, &rl, authority).record;
         assert_eq!(data.sent_transcript_length as usize, sent.len());
         assert_eq!(data.recv_transcript_length as usize, recv.len());
         let encoded = data.encode().expect("encodes");
@@ -616,15 +604,7 @@ fn the_github_exchange_is_revealed_whole() {
 
     let sl = Layout::token_request(GITHUB_TOKEN_SENT).unwrap();
     let rl = Layout::token_response(RECV).unwrap();
-    let data = record(
-        GITHUB_TOKEN_SENT,
-        RECV,
-        &sl,
-        &rl,
-        GITHUB_TOKEN_HOST,
-        1_770_000_000,
-    )
-    .record;
+    let data = record(GITHUB_TOKEN_SENT, RECV, &sl, &rl, GITHUB_TOKEN_HOST).record;
 
     assert_tiles(&data.sent, data.sent_transcript_length, "github exchange");
     assert_eq!(data.sent.revealed.len(), 1);

@@ -5,8 +5,6 @@
 //!
 //! Included by `#[path]` from each example; not an example of its own.
 
-#![allow(dead_code)]
-
 use std::path::Path;
 
 use libid_crypto::keccak256;
@@ -51,11 +49,6 @@ pub fn code_verifier() -> String {
     binding[..32].copy_from_slice(&authorization_digest());
     binding[32..].copy_from_slice(&AUTHORIZATION_NONCE);
     base64url_nopad(&sha2::Sha256::digest(binding))
-}
-
-/// The S256 challenge of that verifier, what the authorization request carries.
-pub fn code_challenge() -> String {
-    base64url_nopad(&sha2::Sha256::digest(code_verifier().as_bytes()))
 }
 
 pub fn base64url_nopad(bytes: &[u8]) -> String {
