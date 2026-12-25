@@ -15,3 +15,6 @@ forwarded-header-value.workspace = true
 http.workspace = true
 humantime.workspace = true
 ipnet.workspace = true
+
+[lints]
+workspace = true

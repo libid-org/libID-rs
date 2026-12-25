@@ -13,6 +13,15 @@
 
 use std::time::Duration;
 
+use tokio::{
+    io::duplex,
+    runtime::Builder,
+    time::{
+        sleep,
+        timeout,
+    },
+};
+
 /// Number of connect-then-disconnect cycles. The pre-fix wedge hits within a
 /// handful of cycles, and each leaked driver task is one live task above
 /// baseline, so both failure modes are unambiguous.
@@ -22,7 +31,7 @@ const CYCLES: usize = 50;
 fn aborted_connection_fails_fast_and_leaves_no_driver_task() {
     // A dedicated runtime whose only tasks are the ones this test spawns, so
     // `num_alive_tasks` counts leaked drivers and nothing else.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
@@ -30,13 +39,13 @@ fn aborted_connection_fails_fast_and_leaves_no_driver_task() {
 
     runtime.block_on(async {
         for cycle in 0..CYCLES {
-            let (client, server) = tokio::io::duplex(1 << 16);
+            let (client, server) = duplex(1 << 16);
             // The probe pattern: the client goes away before speaking the
             // protocol.
             drop(client);
             // Generous bound: on a dead socket the verifier fails in
             // microseconds unless it wedges, which is exactly the regression.
-            tokio::time::timeout(Duration::from_secs(5), libid_tlsn::verifier(server))
+            timeout(Duration::from_secs(5), libid_tlsn::verifier(server))
                 .await
                 .unwrap_or_else(|_| {
                     panic!("cycle {cycle}: verifier wedged on a dead socket")
@@ -47,7 +56,7 @@ fn aborted_connection_fails_fast_and_leaves_no_driver_task() {
 
         // Give cancelled driver tasks time to finish unwinding before
         // counting what is left alive.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(500)).await;
     });
 
     // Only the block_on future ran on this runtime, and it has completed, so

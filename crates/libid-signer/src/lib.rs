@@ -33,6 +33,7 @@ use alloy::{
     primitives::{
         Address,
         FixedBytes,
+        B256,
     },
     signers::{
         aws::AwsSigner,
@@ -427,7 +428,7 @@ impl ManagedSigner {
     /// keccaks the attestation body itself and signs the bare digest, unlike
     /// the claim path above.
     pub async fn sign_prehash(&self, digest: &[u8; 32]) -> Result<Vec<u8>> {
-        let hash = alloy::primitives::B256::from(*digest);
+        let hash = B256::from(*digest);
         let sig = match self {
             Self::Local(s) => s.sign_hash(&hash).await,
             Self::Kms { signer, .. } => signer.sign_hash(&hash).await,

@@ -21,6 +21,15 @@
 //! divergence is silent -- the signature derives a key nobody trusts and every
 //! genuine attestation is rejected with no error saying why.
 
+use bincode::{
+    config::{
+        standard,
+        BigEndian,
+        Configuration,
+        Fixint,
+    },
+    error::EncodeError,
+};
 use libid_crypto::keccak256;
 
 /// Offsets are zero-based into that direction's complete transcript, `start`
@@ -85,12 +94,8 @@ pub const HEADER_LEN: usize = 32 + 8 + 4 + 4;
 /// signed preimage, so a layout change in a patch release would silently
 /// change what every notary signs -- and the cross-language fixture below is
 /// what would catch it.
-const WIRE: bincode::config::Configuration<
-    bincode::config::BigEndian,
-    bincode::config::Fixint,
-> = bincode::config::standard()
-    .with_big_endian()
-    .with_fixed_int_encoding();
+const WIRE: Configuration<BigEndian, Fixint> =
+    standard().with_big_endian().with_fixed_int_encoding();
 
 impl AttestedData {
     /// The `authority_id` of a record covering a session with `server_name`:
@@ -149,14 +154,14 @@ impl AttestedData {
     ///
     /// The layout is the struct above, in declaration order. Nothing here
     /// restates it, so nothing here can drift from it.
-    pub fn encode(&self) -> Result<Vec<u8>, bincode::error::EncodeError> {
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         bincode::encode_to_vec(self, WIRE)
     }
 
     /// What the notary signs, and the only preimage it ever signs
     /// (REQ-COMMON-33).
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn digest(&self) -> Result<[u8; 32], bincode::error::EncodeError> {
+    pub fn digest(&self) -> Result<[u8; 32], EncodeError> {
         Ok(keccak256(&self.encode()?))
     }
 }

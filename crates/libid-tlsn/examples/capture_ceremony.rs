@@ -47,7 +47,16 @@ use std::{
     },
 };
 
-use common::*;
+use common::{
+    base64url_nopad,
+    code_verifier,
+    hex0x,
+    write_sorted,
+    AttestationJson,
+    Submission,
+    BROWSER_AGENT,
+    NOTARY_KEY,
+};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use libid_crypto::{
@@ -61,6 +70,7 @@ use libid_tlsn::{
         FromObserved,
         ObservedSession,
     },
+    Error as TlsnError,
     HttpRequest,
 };
 use libid_transcript::{
@@ -70,6 +80,7 @@ use libid_transcript::{
         profiles,
         token_body,
         Layout,
+        LayoutError,
     },
     AttestationWire,
 };
@@ -77,9 +88,11 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use sha2::Digest as _;
 use tlsn::connection::ServerName;
 use tokio::{
     io::{
+        duplex,
         AsyncReadExt,
         AsyncWriteExt,
     },
@@ -163,6 +176,12 @@ fn form_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The S256 challenge of the submission's verifier, what the authorization
+/// request carries.
+fn code_challenge() -> String {
+    base64url_nopad(&sha2::Sha256::digest(code_verifier().as_bytes()))
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -229,20 +248,16 @@ struct Session {
 /// notary's way and signed the notary's way.
 async fn notarize(
     request: HttpRequest<Full<Bytes>>,
-    layouts: impl FnOnce(
-        &[u8],
-        &[u8],
-    )
-        -> Result<(Layout, Layout), libid_transcript::ceremony::LayoutError>,
+    layouts: impl FnOnce(&[u8], &[u8]) -> Result<(Layout, Layout), LayoutError>,
     sign: &dyn Fn(&[u8; 32]) -> Vec<u8>,
 ) -> Result<Session, String> {
-    let (to_verifier, from_prover) = tokio::io::duplex(1 << 16);
+    let (to_verifier, from_prover) = duplex(1 << 16);
     let verifier = tokio::spawn(libid_tlsn::verifier(from_prover));
     let prover = libid_tlsn::prover_generic(
         to_verifier,
         request,
         |sent, recv| {
-            layouts(sent, recv).map_err(|e| libid_tlsn::Error::MpcTlsFailed {
+            layouts(sent, recv).map_err(|e| TlsnError::MpcTlsFailed {
                 detail: format!("layout: {e}"),
             })
         },
