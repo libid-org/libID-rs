@@ -22,8 +22,10 @@ hex.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The seam of the KMS client a test puts a silent KMS behind.
+aws-smithy-runtime-api = { version = "1", features = ["client"] }
 libid-crypto.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

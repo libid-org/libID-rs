@@ -3337,6 +3337,7 @@ dependencies = [
  "alloy",
  "aws-config",
  "aws-sdk-kms",
+ "aws-smithy-runtime-api",
  "hex",
  "libid-crypto",
  "thiserror 2.0.20",
