@@ -29,7 +29,7 @@ use super::common::hex0x;
 
 /// One notarized session as its prover holds it: both directions in full, the
 /// opening of every commitment, and the record the notary signed.
-pub struct Held {
+pub(crate) struct Held {
     pub sent: Vec<u8>,
     pub recv: Vec<u8>,
     pub openings: Vec<CommitmentOpening>,
@@ -38,7 +38,7 @@ pub struct Held {
 
 /// The identity-link circuit's witness: the platform and four openings.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Witness {
+pub(crate) struct Witness {
     pub platform: String,
     pub token_bearer: Opening,
     pub identity_bearer: Opening,
@@ -48,7 +48,7 @@ pub struct Witness {
 
 /// One committed value: as the wire carried it, then `0x` lowercase hex.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Opening {
+pub(crate) struct Opening {
     pub value: String,
     pub blinder: String,
     pub commitment: String,
@@ -57,7 +57,7 @@ pub struct Opening {
 /// Why a witness could not be built. Each variant names the value that
 /// failed; none carries a value or a blinder.
 #[derive(Debug, thiserror::Error)]
-pub enum WitnessError {
+pub(crate) enum WitnessError {
     #[error("the `{0}` profile has no identity session")]
     NoIdentitySession(&'static str),
     #[error("token bearer: {0}")]
@@ -80,7 +80,7 @@ pub enum WitnessError {
 
 impl Witness {
     /// The witness for `profile`'s token and identity sessions.
-    pub fn of(
+    pub(crate) fn of(
         profile: &Profile,
         token: &Held,
         identity: &Held,

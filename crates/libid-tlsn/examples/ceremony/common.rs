@@ -13,17 +13,17 @@ use serde::Serialize;
 use sha2::Digest as _;
 
 /// anvil #0, the key the contract suites trust.
-pub const NOTARY_KEY: &str =
+pub(crate) const NOTARY_KEY: &str =
     "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 /// The suites' domain, nonce and transaction data.
-pub const OPERATION_DOMAIN: &[u8] = b"libid.bind-identity";
-pub const AUTHORIZATION_NONCE: [u8; 32] = [0x55; 32];
-pub const CEREMONY_VERSION: u16 = 1;
+pub(crate) const OPERATION_DOMAIN: &[u8] = b"libid.bind-identity";
+pub(crate) const AUTHORIZATION_NONCE: [u8; 32] = [0x55; 32];
+pub(crate) const CEREMONY_VERSION: u16 = 1;
 /// The user agent the browser sends on GitHub's identity read.
-pub const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+pub(crate) const BROWSER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 /// `abi.encode(address(0xBEEF))`: the target `IdentityRegistry.bind` binds.
-pub fn transaction_data() -> Vec<u8> {
+pub(crate) fn transaction_data() -> Vec<u8> {
     let mut data = vec![0u8; 32];
     data[30] = 0xBE;
     data[31] = 0xEF;
@@ -32,7 +32,7 @@ pub fn transaction_data() -> Vec<u8> {
 
 /// The Authorization Digest of ceremony-common section 5, as
 /// `CeremonyAuthorization.digest` computes it on any chain.
-pub fn authorization_digest() -> [u8; 32] {
+pub(crate) fn authorization_digest() -> [u8; 32] {
     let data = transaction_data();
     let mut preimage = Vec::with_capacity(70 + data.len());
     preimage.extend_from_slice(&keccak256(OPERATION_DOMAIN));
@@ -44,14 +44,14 @@ pub fn authorization_digest() -> [u8; 32] {
 }
 
 /// The PKCE verifier of section 7: `BASE64URL_NOPAD(SHA256(digest || nonce))`.
-pub fn code_verifier() -> String {
+pub(crate) fn code_verifier() -> String {
     let mut binding = [0u8; 64];
     binding[..32].copy_from_slice(&authorization_digest());
     binding[32..].copy_from_slice(&AUTHORIZATION_NONCE);
     base64url_nopad(&sha2::Sha256::digest(binding))
 }
 
-pub fn base64url_nopad(bytes: &[u8]) -> String {
+pub(crate) fn base64url_nopad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -70,14 +70,14 @@ pub fn base64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
-pub fn hex0x(bytes: &[u8]) -> String {
+pub(crate) fn hex0x(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
 /// What every fixture starts with: which submission the records are bound
 /// to, and who signed them.
 #[derive(Clone, Serialize)]
-pub struct Submission {
+pub(crate) struct Submission {
     pub ceremony_version: u16,
     pub notary: String,
     pub operation_domain: String,
@@ -88,7 +88,7 @@ pub struct Submission {
 
 impl Submission {
     /// The suites' submission, signed by `notary`.
-    pub fn of(notary: &str) -> Self {
+    pub(crate) fn of(notary: &str) -> Self {
         Self {
             ceremony_version: CEREMONY_VERSION,
             notary: notary.into(),
@@ -103,7 +103,7 @@ impl Submission {
 /// An attestation as the fixtures carry it: [`AttestationWire`]'s two byte
 /// strings as `0x` hex, which `vm.parseJsonBytes` reads.
 #[derive(Serialize)]
-pub struct AttestationJson {
+pub(crate) struct AttestationJson {
     pub attested_data: String,
     pub notary_signature: String,
 }
@@ -119,7 +119,7 @@ impl From<&AttestationWire> for AttestationJson {
 
 /// Write `file` to `path` pretty-printed, its keys sorted, with a trailing
 /// newline: the layout the committed fixtures have.
-pub fn write_sorted(path: &Path, file: &impl Serialize) {
+pub(crate) fn write_sorted(path: &Path, file: &impl Serialize) {
     let sorted = serde_json::to_value(file).expect("json");
     let text = serde_json::to_string_pretty(&sorted).expect("json") + "\n";
     std::fs::write(path, text).expect("write");
