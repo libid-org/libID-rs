@@ -401,7 +401,7 @@ impl ManagedSigner {
     /// EIP-191 signature over a 32-byte digest: 65 bytes `r || s || v`,
     /// `v ∈ {27, 28}`, low-s.
     ///
-    /// Byte-compatible with `libid_crypto::sign_eth_claim` — on-chain
+    /// Byte-compatible with `libid_crypto::EthClaimSigner` — on-chain
     /// verifiers cannot tell which produced a signature. There is a test
     /// pinning that equivalence.
     pub async fn sign_claim(&self, digest: &[u8; 32]) -> Result<Vec<u8>> {
@@ -535,6 +535,10 @@ mod tests {
     };
 
     use super::*;
+    use libid_crypto::{
+        EthClaimSigner,
+        EthPublicKey,
+    };
 
     /// A KMS that takes each request and never answers; it counts them.
     #[derive(Clone, Debug, Default)]
@@ -791,7 +795,7 @@ mod tests {
     }
 
     /// Pins ManagedSigner::sign_claim to the exact bytes
-    /// `libid_crypto::sign_eth_claim` produces. Every on-chain verifier
+    /// `libid_crypto::EthClaimSigner` produces. Every on-chain verifier
     /// recovers signatures in this format; if the two paths ever diverge —
     /// v encoding, s normalisation, prefix — proofs signed after a KMS
     /// migration would be rejected on-chain with no useful error. This test
@@ -806,7 +810,7 @@ mod tests {
             d[31] = 1;
             d
         }] {
-            let legacy = libid_crypto::sign_eth_claim(&sk, &digest).unwrap();
+            let legacy = sk.sign_eth_claim(&digest).unwrap();
             let via_managed = managed.sign_claim(&digest).await.unwrap();
             assert_eq!(legacy, via_managed, "digest {digest:02x?}");
             assert_eq!(via_managed.len(), 65);
@@ -823,11 +827,11 @@ mod tests {
 
         assert_eq!(
             hex::encode(managed.compressed_public_key()),
-            libid_crypto::pubkey_to_hex(sk.verifying_key()),
+            sk.verifying_key().compressed_hex(),
         );
         assert_eq!(
             managed.address().into_array(),
-            libid_crypto::pubkey_to_eth_address(sk.verifying_key()),
+            sk.verifying_key().eth_address(),
         );
         assert_eq!(managed.raw_key_bytes(), Some(sk.to_bytes().into()));
     }
