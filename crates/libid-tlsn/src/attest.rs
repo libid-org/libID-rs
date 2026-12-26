@@ -260,24 +260,31 @@ mod tests {
     const X_TOKEN_SENT: &[u8] = b"POST /2/oauth2/token HTTP/1.1\r\nhost: api.x.com\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: 114\r\n\r\ngrant_type=authorization_code&client_id=abc&code=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&code_verifier=xyz";
     const GITHUB_TOKEN_SENT: &[u8] = b"POST /login/oauth/access_token HTTP/1.1\r\nhost: github.com\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: 109\r\n\r\nclient_id=Iv1.x&code=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&code_verifier=xyz&client_secret=deadbeef";
 
-    /// The Platform Verifier requires the revealed ranges and the commitments
-    /// to account for the signed length exactly. That is its rule to enforce,
-    /// not ours -- but a layout that cannot satisfy it produces attestations no
-    /// verifier accepts, so it is worth asserting here on the way out.
-    fn assert_tiles(block: &DirectionBlock, length: u32) {
-        let mut spans: Vec<(u32, u32)> = block
-            .revealed
-            .iter()
-            .map(|r| (r.start, r.start + r.bytes.len() as u32))
-            .chain(block.commitments.iter().map(|c| (c.start, c.end)))
-            .collect();
-        spans.sort_unstable();
-        let mut at = 0u32;
-        for (start, end) in spans {
-            assert_eq!(start, at, "gap or overlap before {start}");
-            at = end;
+    /// Checks a record as its verifier does.
+    trait Tiled {
+        /// The Platform Verifier requires the revealed ranges and the commitments
+        /// to account for the signed length exactly. That is its rule to enforce,
+        /// not ours -- but a layout that cannot satisfy it produces attestations no
+        /// verifier accepts, so it is worth asserting here on the way out.
+        fn assert_tiles(&self, length: u32);
+    }
+
+    impl Tiled for DirectionBlock {
+        fn assert_tiles(&self, length: u32) {
+            let mut spans: Vec<(u32, u32)> = self
+                .revealed
+                .iter()
+                .map(|r| (r.start, r.start + r.bytes.len() as u32))
+                .chain(self.commitments.iter().map(|c| (c.start, c.end)))
+                .collect();
+            spans.sort_unstable();
+            let mut at = 0u32;
+            for (start, end) in spans {
+                assert_eq!(start, at, "gap or overlap before {start}");
+                at = end;
+            }
+            assert_eq!(at, length, "the spans do not reach the signed length");
         }
-        assert_eq!(at, length, "the spans do not reach the signed length");
     }
 
     use super::*;
@@ -300,26 +307,37 @@ mod tests {
     const SENT: &[u8] = b"GET /2/users/me HTTP/1.1\r\nauthorization: Bearer TOK\r\n\r\n";
     const RECV: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\"}";
 
-    /// The session as the notary saw it, for the tests that vary only the
-    /// transcript and the commitments over it.
-    fn observed<'a>(
-        transcript: &'a PartialTranscript,
-        commitments: &'a [TranscriptCommitment],
-    ) -> ObservedSession<'a> {
-        observed_at(transcript, commitments, "api.x.com")
+    /// The session as the notary saw it.
+    trait Observed {
+        /// For the tests that vary only the transcript and the commitments
+        /// over it.
+        fn observed<'a>(
+            &'a self,
+            commitments: &'a [TranscriptCommitment],
+        ) -> ObservedSession<'a> {
+            self.observed_at(commitments, "api.x.com")
+        }
+
+        /// The same, for the one test that varies the authority.
+        fn observed_at<'a>(
+            &'a self,
+            commitments: &'a [TranscriptCommitment],
+            authority: &'a str,
+        ) -> ObservedSession<'a>;
     }
 
-    /// The same, for the one test that varies the authority.
-    fn observed_at<'a>(
-        transcript: &'a PartialTranscript,
-        commitments: &'a [TranscriptCommitment],
-        authority: &'a str,
-    ) -> ObservedSession<'a> {
-        ObservedSession {
-            transcript,
-            authority,
-            commitments,
-            created_at: 1_770_000_000,
+    impl Observed for PartialTranscript {
+        fn observed_at<'a>(
+            &'a self,
+            commitments: &'a [TranscriptCommitment],
+            authority: &'a str,
+        ) -> ObservedSession<'a> {
+            ObservedSession {
+                transcript: self,
+                authority,
+                commitments,
+                created_at: 1_770_000_000,
+            }
         }
     }
 
@@ -353,7 +371,7 @@ mod tests {
         // These appear nowhere in any signed field today, and REQ-COMMON-36
         // makes them the only source of the length the coverage check uses.
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
         assert_eq!(data.sent_transcript_length, SENT.len() as u32);
         assert_eq!(data.recv_transcript_length, RECV.len() as u32);
     }
@@ -361,7 +379,7 @@ mod tests {
     #[test]
     fn encodes_to_the_length_its_own_fields_imply() {
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
         let encoded = data.encode().unwrap();
 
         // No decoder here to round-trip against: decoding is the chain's and
@@ -384,8 +402,8 @@ mod tests {
         // The whole point: what the notary emits must satisfy the coverage
         // check the Platform Verifier runs, or no genuine session ever passes.
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
-        assert_tiles(&data.sent, data.sent_transcript_length);
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
+        data.sent.assert_tiles(data.sent_transcript_length);
     }
 
     #[test]
@@ -394,7 +412,7 @@ mod tests {
         // direction, so a range that took too few or too many would shift the
         // ranges after it.
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
         assert_eq!(
             data.sent.revealed.len(),
             2,
@@ -421,7 +439,7 @@ mod tests {
     #[test]
     fn the_fixture_commits_the_credential_and_reveals_none_of_it() {
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
 
         let token = SENT
             .windows(3)
@@ -449,7 +467,7 @@ mod tests {
     #[test]
     fn authority_is_the_authenticated_server_name() {
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+        let data = AttestedData::from_observed(partial.observed(&commitments)).unwrap();
         assert_eq!(
             data.authority_id,
             AttestedData::authority_id_of("api.x.com")
@@ -468,7 +486,7 @@ mod tests {
         // that the record still comes out canonical when the caller does not.
         let (partial, commitments) = session();
         let data =
-            AttestedData::from_observed(observed_at(&partial, &commitments, "API.X.com"))
+            AttestedData::from_observed(partial.observed_at(&commitments, "API.X.com"))
                 .unwrap();
         assert_eq!(
             data.authority_id,
@@ -484,11 +502,9 @@ mod tests {
         // This observes a different host, so only a record that reads the
         // session can pass.
         let (partial, commitments) = session();
-        let data = AttestedData::from_observed(observed_at(
-            &partial,
-            &commitments,
-            "api.github.com",
-        ))
+        let data = AttestedData::from_observed(
+            partial.observed_at(&commitments, "api.github.com"),
+        )
         .unwrap();
         assert_eq!(
             data.authority_id,
@@ -506,7 +522,7 @@ mod tests {
         // record that dropped it would be judged on a time nobody observed.
         // Nothing asserted it: `created_at: 0` passed the entire suite.
         let (partial, commitments) = session();
-        let mut session_view = observed(&partial, &commitments);
+        let mut session_view = partial.observed(&commitments);
         session_view.created_at = 1_800_000_123;
         let data = AttestedData::from_observed(session_view).unwrap();
         assert_eq!(data.created_at, 1_800_000_123);
@@ -522,7 +538,7 @@ mod tests {
         };
         h.hash.alg = HashAlgId::BLAKE3;
         assert!(matches!(
-            AttestedData::from_observed(observed(&partial, &commitments)),
+            AttestedData::from_observed(partial.observed(&commitments)),
             Err(AttestError::WrongCommitmentAlgorithm(_))
         ));
     }
@@ -538,7 +554,7 @@ mod tests {
             hash: hash32(7),
         })];
         assert!(matches!(
-            AttestedData::from_observed(observed(&partial, &commitments)),
+            AttestedData::from_observed(partial.observed(&commitments)),
             Err(AttestError::DisjointCommitment(2))
         ));
     }
@@ -575,7 +591,7 @@ mod tests {
             let partial = Transcript::new(SENT, recv)
                 .to_partial(sent_revealed.clone(), RangeSet::from(0..recv.len()));
             let data =
-                AttestedData::from_observed(observed(&partial, &commitments)).unwrap();
+                AttestedData::from_observed(partial.observed(&commitments)).unwrap();
             headers.push(data.encode().unwrap()[..HEADER_LEN].to_vec());
         }
         assert_eq!(
@@ -589,11 +605,11 @@ mod tests {
         let b = Transcript::new(SENT, other_recv)
             .to_partial(sent_revealed, RangeSet::from(0..other_recv.len()));
         assert_ne!(
-            AttestedData::from_observed(observed(&a, &commitments))
+            AttestedData::from_observed(a.observed(&commitments))
                 .unwrap()
                 .encode()
                 .unwrap(),
-            AttestedData::from_observed(observed(&b, &commitments))
+            AttestedData::from_observed(b.observed(&commitments))
                 .unwrap()
                 .encode()
                 .unwrap(),
@@ -634,7 +650,7 @@ mod tests {
                 }));
             }
         }
-        AttestedData::from_observed(observed(&partial, &commitments)).unwrap()
+        AttestedData::from_observed(partial.observed(&commitments)).unwrap()
     }
 
     #[test]
@@ -645,8 +661,8 @@ mod tests {
         let s = Layout::identity_request(sent).unwrap();
         let r = Layout::identity_response(recv, &profiles::X.identity.unwrap()).unwrap();
         let data = round_trip(sent, recv, &s, &r);
-        assert_tiles(&data.sent, data.sent_transcript_length);
-        assert_tiles(&data.received, data.recv_transcript_length);
+        data.sent.assert_tiles(data.sent_transcript_length);
+        data.received.assert_tiles(data.recv_transcript_length);
 
         // And exactly one credential is hidden in the request, which is what
         // ties the framed range to the one the circuit opens.
@@ -661,7 +677,7 @@ mod tests {
         let s = Layout::token_request(sent).unwrap();
         let r = Layout::token_response(recv).unwrap();
         let data = round_trip(sent, recv, &s, &r);
-        assert_tiles(&data.sent, data.sent_transcript_length);
+        data.sent.assert_tiles(data.sent_transcript_length);
         // The token request is revealed whole, so the verifier can see the head
         // boundary and locate the body by the framing the server parsed.
         assert!(data.sent.commitments.is_empty());
@@ -677,7 +693,7 @@ mod tests {
         let s = Layout::token_request(sent).unwrap();
         let r = Layout::token_response(recv).unwrap();
         let data = round_trip(sent, recv, &s, &r);
-        assert_tiles(&data.sent, data.sent_transcript_length);
+        data.sent.assert_tiles(data.sent_transcript_length);
         assert_eq!(data.sent.revealed.len(), 1);
         assert!(data.sent.commitments.is_empty());
         // `client_secret` is a public credential: the verifier reads it.

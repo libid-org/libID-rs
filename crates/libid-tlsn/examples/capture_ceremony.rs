@@ -62,8 +62,8 @@ use hyper::body::Bytes;
 use libid_crypto::{
     hex_to_signing_key,
     keccak256,
-    pubkey_to_eth_address,
-    sign_eth_claim,
+    EthClaimSigner,
+    EthPublicKey,
 };
 use libid_tlsn::{
     attest::{
@@ -78,9 +78,9 @@ use libid_transcript::{
     ceremony::{
         form_encode,
         profiles,
-        token_body,
         Layout,
         LayoutError,
+        TokenBody,
     },
     AttestationWire,
 };
@@ -374,8 +374,8 @@ async fn main() {
     let args = args();
     std::fs::create_dir_all(&args.out).expect("output directory");
     let key = hex_to_signing_key(NOTARY_KEY).expect("notary key");
-    let notary = hex0x(&pubkey_to_eth_address(key.verifying_key()));
-    let sign = |digest: &[u8; 32]| sign_eth_claim(&key, digest).expect("sign");
+    let notary = hex0x(&key.verifying_key().eth_address());
+    let sign = |digest: &[u8; 32]| key.sign_eth_claim(digest).expect("sign");
     let verifier = code_verifier();
     let challenge = code_challenge();
     let state =
@@ -403,16 +403,16 @@ async fn main() {
     let (token, identity) = match args.platform.as_str() {
         "x" => {
             let profile = profiles::X;
-            let body = token_body(
-                &profile.token.unwrap(),
-                &[
+            let body = profile
+                .token
+                .unwrap()
+                .token_body(&[
                     ("client_id", &args.client_id),
                     ("code", &code),
                     ("redirect_uri", &args.redirect_uri),
                     ("code_verifier", &verifier),
-                ],
-            )
-            .unwrap_or_else(|e| fail(e.to_string()));
+                ])
+                .unwrap_or_else(|e| fail(e.to_string()));
             // As the browser's `buildTokenRequest` sets them.
             let token = notarize(
                 request(
@@ -466,17 +466,17 @@ async fn main() {
                 .client_secret
                 .as_deref()
                 .expect("--client-secret for github");
-            let body = token_body(
-                &profile.token.unwrap(),
-                &[
+            let body = profile
+                .token
+                .unwrap()
+                .token_body(&[
                     ("client_id", &args.client_id),
                     ("code", &code),
                     ("redirect_uri", &args.redirect_uri),
                     ("code_verifier", &verifier),
                     ("client_secret", secret),
-                ],
-            )
-            .unwrap_or_else(|e| fail(e.to_string()));
+                ])
+                .unwrap_or_else(|e| fail(e.to_string()));
             // The body is the profile's `token_fields` in order; hyper appends
             // the length.
             let token = notarize(

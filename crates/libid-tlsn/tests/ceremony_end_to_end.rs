@@ -30,8 +30,8 @@ use libid_transcript::{
     },
     ceremony::{
         profiles,
-        token_body,
         Layout,
+        TokenBody,
     },
 };
 use rangeset::set::RangeSet;
@@ -77,13 +77,20 @@ const GITHUB_ID_RECV: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\n  \"login\": \"OctoCat
 /// When every session here was attested, in Unix seconds.
 const CREATED_AT: u64 = 1_770_000_000;
 
-/// A distinct, fixed blinder per commitment, so the records reproduce.
-fn blinder(direction: Direction, index: usize) -> [u8; 16] {
-    let tag = match direction {
-        Direction::Sent => 0x50,
-        Direction::Received => 0xA0,
-    };
-    std::array::from_fn(|i| tag ^ (index as u8) ^ (i as u8).wrapping_mul(17))
+/// Blinds the commitments of one direction.
+trait Blinds {
+    /// A distinct, fixed blinder per commitment, so the records reproduce.
+    fn blinder(self, index: usize) -> [u8; 16];
+}
+
+impl Blinds for Direction {
+    fn blinder(self, index: usize) -> [u8; 16] {
+        let tag = match self {
+            Direction::Sent => 0x50,
+            Direction::Received => 0xA0,
+        };
+        std::array::from_fn(|i| tag ^ (index as u8) ^ (i as u8).wrapping_mul(17))
+    }
 }
 
 /// A pair of layouts as the session MPC would leave: the transcript, the
@@ -103,7 +110,7 @@ fn record(sent: &[u8], recv: &[u8], sl: &Layout, rl: &Layout, authority: &str) -
         (Direction::Received, recv, &rl.commit),
     ] {
         for (i, c) in commit.iter().enumerate() {
-            let blinder = blinder(direction, i);
+            let blinder = direction.blinder(i);
             commitments.push(TranscriptCommitment::Hash(PlaintextHash {
                 direction,
                 idx: RangeSet::from(c.clone()),
@@ -133,36 +140,6 @@ fn record(sent: &[u8], recv: &[u8], sl: &Layout, rl: &Layout, authority: &str) -
         openings,
         record,
     }
-}
-
-/// `CeremonyAttestation.requireExactCoverage`: revealed ranges and commitments
-/// account for `[0, length)` with no gap and no overlap.
-fn assert_tiles(block: &DirectionBlock, length: u32, what: &str) {
-    let mut spans: Vec<(u32, u32)> = block
-        .revealed
-        .iter()
-        .map(|r| (r.start, r.start + r.bytes.len() as u32))
-        .chain(block.commitments.iter().map(|c| (c.start, c.end)))
-        .collect();
-    spans.sort_by_key(|s| s.0);
-    let mut at = 0u32;
-    for (start, end) in spans {
-        assert_eq!(start, at, "{what}: gap or overlap at {at}");
-        assert!(end > start, "{what}: empty span at {start}");
-        at = end;
-    }
-    assert_eq!(
-        at, length,
-        "{what}: coverage stops short of the signed length"
-    );
-}
-
-/// The revealed bytes of one direction, joined in offset order — what the
-/// verifier's cross-range delimiter count reads.
-fn joined(block: &DirectionBlock) -> Vec<u8> {
-    let mut ranges: Vec<_> = block.revealed.iter().collect();
-    ranges.sort_by_key(|r| r.start);
-    ranges.iter().flat_map(|r| r.bytes.clone()).collect()
 }
 
 fn count(haystack: &[u8], needle: &[u8]) -> usize {
@@ -205,55 +182,6 @@ fn normalization_is_the_contract_s() {
     assert_eq!(normalized(b"{\"id\":123 4}"), b"{\"id\":123 4}");
 }
 
-/// The commitments `CeremonyAttestation.framing` anchors with `prefix`: a
-/// revealed range ends where the commitment starts, and ends, normalized, with
-/// `prefix`.
-fn anchored<'a>(block: &'a DirectionBlock, prefix: &[u8]) -> Vec<&'a RangeCommitment> {
-    block
-        .commitments
-        .iter()
-        .filter(|c| {
-            block.revealed.iter().any(|r| {
-                r.start + r.bytes.len() as u32 == c.start
-                    && normalized(&r.bytes).ends_with(prefix)
-            })
-        })
-        .collect()
-}
-
-/// The revealed range starting at `at`, if one does.
-fn revealed_at(block: &DirectionBlock, at: u32) -> Option<&[u8]> {
-    block
-        .revealed
-        .iter()
-        .find(|r| r.start == at)
-        .map(|r| r.bytes.as_slice())
-}
-
-/// The prefix once across the revealed bytes, and exactly one commitment it
-/// anchors whose next revealed range `closes` accepts:
-/// `CeremonyAttestation.requireFramedCommitment` with [`quote`],
-/// `requireFramedInteger` with [`terminator`].
-fn framed<'a>(
-    block: &'a DirectionBlock,
-    prefix: &[u8],
-    closes: fn(&[u8]) -> bool,
-) -> &'a RangeCommitment {
-    assert_eq!(
-        count(&normalized(&joined(block)), prefix),
-        1,
-        "AmbiguousFraming"
-    );
-    let framed: Vec<_> = anchored(block, prefix)
-        .into_iter()
-        .filter(|c| revealed_at(block, c.end).is_some_and(closes))
-        .collect();
-    let [framed] = framed.as_slice() else {
-        panic!("{} commitments framed, not one", framed.len());
-    };
-    framed
-}
-
 /// A string value closes on its quote.
 fn quote(next: &[u8]) -> bool {
     next.starts_with(b"\"")
@@ -269,31 +197,131 @@ fn terminator(next: &[u8]) -> bool {
     )
 }
 
-/// `CeremonyAttestation.requireBearerHeaderRequest`'s framing: exactly one
-/// commitment, a revealed range ending in the bearer prefix where it starts,
-/// and one starting with CRLF where it ends.
-fn framed_bearer(block: &DirectionBlock) -> &RangeCommitment {
-    let [bearer] = block.commitments.as_slice() else {
-        panic!(
-            "NotOneCommitment: {} commitments in the identity request",
-            block.commitments.len()
+/// The rules the Solidity side holds one direction of a record to.
+trait Verified {
+    /// `CeremonyAttestation.requireExactCoverage`: revealed ranges and commitments
+    /// account for `[0, length)` with no gap and no overlap.
+    fn assert_tiles(&self, length: u32, what: &str);
+
+    /// The revealed bytes of one direction, joined in offset order — what the
+    /// verifier's cross-range delimiter count reads.
+    fn joined(&self) -> Vec<u8>;
+
+    /// The commitments `CeremonyAttestation.framing` anchors with `prefix`: a
+    /// revealed range ends where the commitment starts, and ends, normalized, with
+    /// `prefix`.
+    fn anchored<'a>(&'a self, prefix: &[u8]) -> Vec<&'a RangeCommitment>;
+
+    /// The revealed range starting at `at`, if one does.
+    fn revealed_at(&self, at: u32) -> Option<&[u8]>;
+
+    /// The prefix once across the revealed bytes, and exactly one commitment it
+    /// anchors whose next revealed range `closes` accepts:
+    /// `CeremonyAttestation.requireFramedCommitment` with [`quote`],
+    /// `requireFramedInteger` with [`terminator`].
+    fn framed<'a>(
+        &'a self,
+        prefix: &[u8],
+        closes: fn(&[u8]) -> bool,
+    ) -> &'a RangeCommitment;
+
+    /// `CeremonyAttestation.requireBearerHeaderRequest`'s framing: exactly one
+    /// commitment, a revealed range ending in the bearer prefix where it starts,
+    /// and one starting with CRLF where it ends.
+    fn framed_bearer(&self) -> &RangeCommitment;
+}
+
+impl Verified for DirectionBlock {
+    fn assert_tiles(&self, length: u32, what: &str) {
+        let mut spans: Vec<(u32, u32)> = self
+            .revealed
+            .iter()
+            .map(|r| (r.start, r.start + r.bytes.len() as u32))
+            .chain(self.commitments.iter().map(|c| (c.start, c.end)))
+            .collect();
+        spans.sort_by_key(|s| s.0);
+        let mut at = 0u32;
+        for (start, end) in spans {
+            assert_eq!(start, at, "{what}: gap or overlap at {at}");
+            assert!(end > start, "{what}: empty span at {start}");
+            at = end;
+        }
+        assert_eq!(
+            at, length,
+            "{what}: coverage stops short of the signed length"
         );
-    };
-    let before = block
-        .revealed
-        .iter()
-        .find(|r| r.start + r.bytes.len() as u32 == bearer.start)
-        .expect("a revealed range ends where the commitment begins");
-    // The contract's `BEARER_PREFIX`, spelled out rather than taken from the
-    // crate under test.
-    assert!(
-        before.bytes.ends_with(b"\r\nauthorization: Bearer "),
-        "BadBearerFraming"
-    );
-    let after = revealed_at(block, bearer.end)
-        .expect("a revealed range begins where the commitment ends");
-    assert!(after.starts_with(b"\r\n"), "BadBearerFraming");
-    bearer
+    }
+
+    fn joined(&self) -> Vec<u8> {
+        let mut ranges: Vec<_> = self.revealed.iter().collect();
+        ranges.sort_by_key(|r| r.start);
+        ranges.iter().flat_map(|r| r.bytes.clone()).collect()
+    }
+
+    fn anchored<'a>(&'a self, prefix: &[u8]) -> Vec<&'a RangeCommitment> {
+        self.commitments
+            .iter()
+            .filter(|c| {
+                self.revealed.iter().any(|r| {
+                    r.start + r.bytes.len() as u32 == c.start
+                        && normalized(&r.bytes).ends_with(prefix)
+                })
+            })
+            .collect()
+    }
+
+    fn revealed_at(&self, at: u32) -> Option<&[u8]> {
+        self.revealed
+            .iter()
+            .find(|r| r.start == at)
+            .map(|r| r.bytes.as_slice())
+    }
+
+    fn framed<'a>(
+        &'a self,
+        prefix: &[u8],
+        closes: fn(&[u8]) -> bool,
+    ) -> &'a RangeCommitment {
+        assert_eq!(
+            count(&normalized(&self.joined()), prefix),
+            1,
+            "AmbiguousFraming"
+        );
+        let framed: Vec<_> = self
+            .anchored(prefix)
+            .into_iter()
+            .filter(|c| self.revealed_at(c.end).is_some_and(closes))
+            .collect();
+        let [framed] = framed.as_slice() else {
+            panic!("{} commitments framed, not one", framed.len());
+        };
+        framed
+    }
+
+    fn framed_bearer(&self) -> &RangeCommitment {
+        let [bearer] = self.commitments.as_slice() else {
+            panic!(
+                "NotOneCommitment: {} commitments in the identity request",
+                self.commitments.len()
+            );
+        };
+        let before = self
+            .revealed
+            .iter()
+            .find(|r| r.start + r.bytes.len() as u32 == bearer.start)
+            .expect("a revealed range ends where the commitment begins");
+        // The contract's `BEARER_PREFIX`, spelled out rather than taken from the
+        // crate under test.
+        assert!(
+            before.bytes.ends_with(b"\r\nauthorization: Bearer "),
+            "BadBearerFraming"
+        );
+        let after = self
+            .revealed_at(bearer.end)
+            .expect("a revealed range begins where the commitment ends");
+        assert!(after.starts_with(b"\r\n"), "BadBearerFraming");
+        bearer
+    }
 }
 
 /// The bytes a commitment covers, from the full transcript.
@@ -320,34 +348,28 @@ fn the_token_fixtures_declare_their_body_length() {
     }
 }
 
-/// The token fixtures' bodies are what `token_body` serializes from each
+/// The token fixtures' bodies are what [`TokenBody`] serializes from each
 /// profile's form.
 #[test]
 fn the_token_fixtures_carry_the_profile_forms() {
     let body = |sent: &[u8]| head_and_body(sent).1.to_owned();
-    let x = token_body(
-        &profiles::X.token.unwrap(),
-        &[
-            ("client_id", "abc"),
-            ("code", "abc123"),
-            ("redirect_uri", "https://app.example/cb"),
-            (
-                "code_verifier",
-                "5teBDl6cz4U77aFweV5PbMhBJ_lEFv6LLNKzqnDI5lo",
-            ),
-        ],
-    );
+    let x = profiles::X.token.unwrap().token_body(&[
+        ("client_id", "abc"),
+        ("code", "abc123"),
+        ("redirect_uri", "https://app.example/cb"),
+        (
+            "code_verifier",
+            "5teBDl6cz4U77aFweV5PbMhBJ_lEFv6LLNKzqnDI5lo",
+        ),
+    ]);
     assert_eq!(x, Ok(body(TOKEN_SENT)));
-    let github = token_body(
-        &profiles::GITHUB.token.unwrap(),
-        &[
-            ("client_id", "Iv1.x"),
-            ("code", "abc"),
-            ("redirect_uri", "https://app.example/cb"),
-            ("code_verifier", "xyz"),
-            ("client_secret", "deadbeef"),
-        ],
-    );
+    let github = profiles::GITHUB.token.unwrap().token_body(&[
+        ("client_id", "Iv1.x"),
+        ("code", "abc"),
+        ("redirect_uri", "https://app.example/cb"),
+        ("code_verifier", "xyz"),
+        ("client_secret", "deadbeef"),
+    ]);
     assert_eq!(github, Ok(body(GITHUB_TOKEN_SENT)));
 }
 
@@ -357,12 +379,10 @@ fn the_token_session_produces_a_record_the_verifier_accepts() {
     let rl = Layout::token_response(TOKEN_RECV).unwrap();
     let data = record(TOKEN_SENT, TOKEN_RECV, &sl, &rl, X_TOKEN_HOST).record;
 
-    assert_tiles(&data.sent, data.sent_transcript_length, "token request");
-    assert_tiles(
-        &data.received,
-        data.recv_transcript_length,
-        "token response",
-    );
+    data.sent
+        .assert_tiles(data.sent_transcript_length, "token request");
+    data.received
+        .assert_tiles(data.recv_transcript_length, "token response");
 
     // `_tokenBody`: ONE revealed sent range, anchored at the origin. Every
     // token request is revealed whole.
@@ -382,9 +402,9 @@ fn the_token_session_produces_a_record_the_verifier_accepts() {
     // `requireFramedCommitment`: exactly one commitment is framed as the
     // bearer, it covers exactly the bearer, and the bearer is not readable
     // anywhere.
-    let bearer = framed(&data.received, b"\"access_token\":\"", quote);
+    let bearer = data.received.framed(b"\"access_token\":\"", quote);
     assert_eq!(covered(TOKEN_RECV, bearer), b"SECRETBEARER");
-    assert_eq!(count(&joined(&data.received), b"SECRETBEARER"), 0);
+    assert_eq!(count(&data.received.joined(), b"SECRETBEARER"), 0);
 }
 
 #[test]
@@ -393,12 +413,10 @@ fn the_identity_session_produces_a_record_the_verifier_accepts() {
     let rl = Layout::identity_response(ID_RECV, &profiles::X.identity.unwrap()).unwrap();
     let data = record(ID_SENT, ID_RECV, &sl, &rl, X_ID_HOST).record;
 
-    assert_tiles(&data.sent, data.sent_transcript_length, "identity request");
-    assert_tiles(
-        &data.received,
-        data.recv_transcript_length,
-        "identity response",
-    );
+    data.sent
+        .assert_tiles(data.sent_transcript_length, "identity request");
+    data.received
+        .assert_tiles(data.recv_transcript_length, "identity response");
 
     // `_identitySession`: the request line sits at offset 0.
     let first = data.sent.revealed.iter().min_by_key(|r| r.start).unwrap();
@@ -407,11 +425,11 @@ fn the_identity_session_produces_a_record_the_verifier_accepts() {
 
     // `requireBearerHeaderRequest`: exactly one commitment, framed by the
     // header bytes REQ-COMMON-40 names.
-    let bearer = framed_bearer(&data.sent);
+    let bearer = data.sent.framed_bearer();
     assert_eq!(covered(ID_SENT, bearer), b"SECRETBEARER");
 
     // REQ-COMMON-39, counted over the CONCATENATION: one authorization header.
-    let mut normalized = joined(&data.sent).to_ascii_lowercase();
+    let mut normalized = data.sent.joined().to_ascii_lowercase();
     normalized.retain(|&b| b != b' ' && b != b'\t');
     assert_eq!(count(&normalized, b"\r\nauthorization:bearer"), 1);
 
@@ -424,7 +442,7 @@ fn the_identity_session_produces_a_record_the_verifier_accepts() {
     );
 
     // The verifier reads each member's anchor once, and neither value.
-    let body = joined(&data.received);
+    let body = data.received.joined();
     assert_eq!(count(&body, b"\"id\":\""), 1);
     assert_eq!(count(&body, b"\"username\":\""), 1);
     assert_eq!(count(&body, b"2244994945"), 0, "the id is committed");
@@ -436,8 +454,8 @@ fn the_identity_session_produces_a_record_the_verifier_accepts() {
 
     // `requireFramedCommitment`: each value is exactly one committed range,
     // framed by its revealed anchors, and covers exactly the value.
-    let id = framed(&data.received, b"\"id\":\"", quote);
-    let handle = framed(&data.received, b"\"username\":\"", quote);
+    let id = data.received.framed(b"\"id\":\"", quote);
+    let handle = data.received.framed(b"\"username\":\"", quote);
     assert_eq!(covered(ID_RECV, id), b"2244994945");
     assert_eq!(covered(ID_RECV, handle), b"Alice_1");
 }
@@ -453,61 +471,62 @@ fn sha256(value: &[u8], blinder: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// The witness the identity-link circuit opens, built from the prover's
-/// openings, against the commitments the verifier's record carries.
-fn assert_the_witness_opens_the_record(
-    profile: &profiles::Profile,
-    token: &Held,
-    identity: &Held,
-) {
-    let witness =
-        Witness::of(profile, token, identity).expect("the witness opens the record");
-    assert_eq!(witness.platform, profile.platform);
-    let json = serde_json::to_value(&witness).unwrap();
-    assert_eq!(serde_json::from_value::<Witness>(json).unwrap(), witness);
+/// Links the two sessions of a profile.
+trait Linked {
+    /// The witness the identity-link circuit opens, built from the prover's
+    /// openings, against the commitments the verifier's record carries.
+    fn assert_the_witness_opens_the_record(&self, token: &Held, identity: &Held);
+}
 
-    // Each value opens the commitment the verifier's rules select, recomputed
-    // with `sha2` independently of the builder.
-    let session = profile.identity.unwrap();
-    let id = match session.id_shape {
-        profiles::IdShape::JsonString => framed(
-            &identity.record.received,
-            format!("\"{}\":\"", session.id_field).as_bytes(),
-            quote,
-        ),
-        profiles::IdShape::JsonInteger => framed(
-            &identity.record.received,
-            format!("\"{}\":", session.id_field).as_bytes(),
-            terminator,
-        ),
-    };
-    let handle = framed(
-        &identity.record.received,
-        format!("\"{}\":\"", session.handle_field).as_bytes(),
-        quote,
-    );
-    for (name, opened, bytes, framed) in [
-        (
-            "token_bearer",
-            &witness.token_bearer,
-            &token.recv,
-            framed(&token.record.received, b"\"access_token\":\"", quote),
-        ),
-        (
-            "identity_bearer",
-            &witness.identity_bearer,
-            &identity.sent,
-            framed_bearer(&identity.record.sent),
-        ),
-        ("id", &witness.id, &identity.recv, id),
-        ("handle", &witness.handle, &identity.recv, handle),
-    ] {
-        assert_eq!(opened.commitment, hex0x(&framed.commitment), "{name}");
-        let value = covered(bytes, framed);
-        assert_eq!(opened.value.as_bytes(), value, "{name}");
-        let blinder = hex::decode(opened.blinder.strip_prefix("0x").unwrap()).unwrap();
-        assert_eq!(blinder.len(), 16, "{name}: the blinder is 16 bytes");
-        assert_eq!(sha256(value, &blinder), framed.commitment, "{name}");
+impl Linked for profiles::Profile {
+    fn assert_the_witness_opens_the_record(&self, token: &Held, identity: &Held) {
+        let witness =
+            Witness::of(self, token, identity).expect("the witness opens the record");
+        assert_eq!(witness.platform, self.platform);
+        let json = serde_json::to_value(&witness).unwrap();
+        assert_eq!(serde_json::from_value::<Witness>(json).unwrap(), witness);
+
+        // Each value opens the commitment the verifier's rules select, recomputed
+        // with `sha2` independently of the builder.
+        let session = self.identity.unwrap();
+        let id = match session.id_shape {
+            profiles::IdShape::JsonString => identity
+                .record
+                .received
+                .framed(format!("\"{}\":\"", session.id_field).as_bytes(), quote),
+            profiles::IdShape::JsonInteger => identity
+                .record
+                .received
+                .framed(format!("\"{}\":", session.id_field).as_bytes(), terminator),
+        };
+        let handle = identity
+            .record
+            .received
+            .framed(format!("\"{}\":\"", session.handle_field).as_bytes(), quote);
+        for (name, opened, bytes, framed) in [
+            (
+                "token_bearer",
+                &witness.token_bearer,
+                &token.recv,
+                token.record.received.framed(b"\"access_token\":\"", quote),
+            ),
+            (
+                "identity_bearer",
+                &witness.identity_bearer,
+                &identity.sent,
+                identity.record.sent.framed_bearer(),
+            ),
+            ("id", &witness.id, &identity.recv, id),
+            ("handle", &witness.handle, &identity.recv, handle),
+        ] {
+            assert_eq!(opened.commitment, hex0x(&framed.commitment), "{name}");
+            let value = covered(bytes, framed);
+            assert_eq!(opened.value.as_bytes(), value, "{name}");
+            let blinder =
+                hex::decode(opened.blinder.strip_prefix("0x").unwrap()).unwrap();
+            assert_eq!(blinder.len(), 16, "{name}: the blinder is 16 bytes");
+            assert_eq!(sha256(value, &blinder), framed.commitment, "{name}");
+        }
     }
 }
 
@@ -527,7 +546,7 @@ fn the_identity_link_witness_opens_the_records() {
         &Layout::identity_response(ID_RECV, &profiles::X.identity.unwrap()).unwrap(),
         X_ID_HOST,
     );
-    assert_the_witness_opens_the_record(&profiles::X, &x_token, &x_identity);
+    profiles::X.assert_the_witness_opens_the_record(&x_token, &x_identity);
 
     let github_token = record(
         GITHUB_TOKEN_SENT,
@@ -544,26 +563,21 @@ fn the_identity_link_witness_opens_the_records() {
             .unwrap(),
         GITHUB_ID_HOST,
     );
-    assert_the_witness_opens_the_record(
-        &profiles::GITHUB,
-        &github_token,
-        &github_identity,
-    );
+    profiles::GITHUB.assert_the_witness_opens_the_record(&github_token, &github_identity);
 
     // GitHub's bare id: the commitment is the digits alone, closed by a
     // revealed ` ,`, and nothing else of the account is revealed.
     let received = &github_identity.record.received;
-    assert_tiles(
-        received,
+    received.assert_tiles(
         github_identity.record.recv_transcript_length,
         "github identity response",
     );
-    let body = joined(received);
+    let body = received.joined();
     for hidden in [&b"583231"[..], b"OctoCat", b"MDQ6", b"pro"] {
         assert_eq!(count(&body, hidden), 0, "{hidden:?} is committed");
     }
-    let id = framed(received, b"\"id\":", terminator);
-    assert_eq!(revealed_at(received, id.end), Some(&b" ,"[..]));
+    let id = received.framed(b"\"id\":", terminator);
+    assert_eq!(received.revealed_at(id.end), Some(&b" ,"[..]));
 }
 
 /// The record has to survive the wire, not merely exist: the encoding is what
@@ -606,10 +620,11 @@ fn the_github_exchange_is_revealed_whole() {
     let rl = Layout::token_response(RECV).unwrap();
     let data = record(GITHUB_TOKEN_SENT, RECV, &sl, &rl, GITHUB_TOKEN_HOST).record;
 
-    assert_tiles(&data.sent, data.sent_transcript_length, "github exchange");
+    data.sent
+        .assert_tiles(data.sent_transcript_length, "github exchange");
     assert_eq!(data.sent.revealed.len(), 1);
     assert_eq!(data.sent.revealed[0].start, 0);
     assert_eq!(data.sent.revealed[0].bytes.len(), GITHUB_TOKEN_SENT.len());
     assert!(data.sent.commitments.is_empty());
-    assert_eq!(count(&joined(&data.sent), b"deadbeef"), 1);
+    assert_eq!(count(&data.sent.joined(), b"deadbeef"), 1);
 }

@@ -7,7 +7,6 @@
 //! decoder has to agree with live in `libid-transcript`.
 
 use k256::ecdsa::{
-    signature::hazmat::PrehashSigner,
     RecoveryId,
     Signature,
     SigningKey,
@@ -51,41 +50,57 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     output
 }
 
-/// Convert a public key to an Ethereum address (last 20 bytes of keccak256 of
-/// the uncompressed point).
-pub fn pubkey_to_eth_address(key: &VerifyingKey) -> [u8; 20] {
-    let uncompressed = key.to_encoded_point(false);
-    let hash = keccak256(&uncompressed.as_bytes()[1..]);
-    let mut addr = [0u8; 20];
-    addr.copy_from_slice(&hash[12..]);
-    addr
+/// The Ethereum forms of a secp256k1 public key.
+pub trait EthPublicKey {
+    /// The Ethereum address: the last 20 bytes of keccak256 of the
+    /// uncompressed point.
+    fn eth_address(&self) -> [u8; 20];
+
+    /// The compressed key (33 bytes), hex-encoded.
+    fn compressed_hex(&self) -> String;
 }
 
-/// Hex-encode a compressed public key (33 bytes).
-pub fn pubkey_to_hex(key: &VerifyingKey) -> String {
-    hex::encode(key.to_sec1_bytes())
+impl EthPublicKey for VerifyingKey {
+    fn eth_address(&self) -> [u8; 20] {
+        let uncompressed = self.to_encoded_point(false);
+        let hash = keccak256(&uncompressed.as_bytes()[1..]);
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&hash[12..]);
+        addr
+    }
+
+    fn compressed_hex(&self) -> String {
+        hex::encode(self.to_sec1_bytes())
+    }
 }
 
-/// EIP-191 sign a 32-byte digest. Returns a 65-byte signature: r || s || v.
-pub fn sign_eth_claim(key: &SigningKey, digest: &[u8; 32]) -> Result<Vec<u8>> {
-    let mut prefixed = Vec::with_capacity(60);
-    prefixed.extend_from_slice(b"\x19Ethereum Signed Message:\n32");
-    prefixed.extend_from_slice(digest);
-    let eth_hash = keccak256(&prefixed);
-    let (sig, recid): (Signature, RecoveryId) =
-        key.sign_prehash(&eth_hash)
-            .map_err(|e| Error::CryptoFailed {
+/// Signs claims as Ethereum's `personal_sign` does.
+pub trait EthClaimSigner {
+    /// EIP-191 sign a 32-byte digest. Returns a 65-byte signature: r || s || v.
+    fn sign_eth_claim(&self, digest: &[u8; 32]) -> Result<Vec<u8>>;
+}
+
+impl EthClaimSigner for SigningKey {
+    fn sign_eth_claim(&self, digest: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut prefixed = Vec::with_capacity(60);
+        prefixed.extend_from_slice(b"\x19Ethereum Signed Message:\n32");
+        prefixed.extend_from_slice(digest);
+        let eth_hash = keccak256(&prefixed);
+        let (sig, recid) = self.sign_prehash_recoverable(&eth_hash).map_err(|e| {
+            Error::CryptoFailed {
                 op: "EIP-191 sign".into(),
                 detail: format!("{e}"),
-            })?;
-    let mut out = Vec::with_capacity(65);
-    out.extend_from_slice(&sig.to_bytes());
-    // k256 emits the recovery byte as 0/1; Solidity (and OZ `ECDSA.recover`)
-    // expect 27/28. Bake the EVM offset in so on-chain consumers don't need
-    // to know which convention the signer used. `recover_eth_claim` strips
-    // it back before handing to `k256::RecoveryId::from_byte`.
-    out.push(recid.to_byte().wrapping_add(27));
-    Ok(out)
+            }
+        })?;
+        let mut out = Vec::with_capacity(65);
+        out.extend_from_slice(&sig.to_bytes());
+        // k256 emits the recovery byte as 0/1; Solidity (and OZ `ECDSA.recover`)
+        // expect 27/28. Bake the EVM offset in so on-chain consumers don't need
+        // to know which convention the signer used. `recover_eth_claim` strips
+        // it back before handing to `k256::RecoveryId::from_byte`.
+        out.push(recid.to_byte().wrapping_add(27));
+        Ok(out)
+    }
 }
 
 /// Recover the public key from an EIP-191 signature over a 32-byte digest.
@@ -158,7 +173,7 @@ mod tests {
         // that comparison exists for.
         let (sk, vk) = generate_keypair();
         let signed = keccak256(b"the record the notary saw");
-        let sig = sign_eth_claim(&sk, &signed).unwrap();
+        let sig = sk.sign_eth_claim(&signed).unwrap();
 
         let other = recover_eth_claim(&sig, &keccak256(b"some other record")).unwrap();
         assert_ne!(vk, other, "another digest must not recover the signer");
@@ -171,7 +186,7 @@ mod tests {
     fn the_eth_claim_recovery_refuses_what_it_cannot_read() {
         let (sk, _) = generate_keypair();
         let digest = keccak256(b"a claim");
-        let sig = sign_eth_claim(&sk, &digest).unwrap();
+        let sig = sk.sign_eth_claim(&digest).unwrap();
 
         assert!(recover_eth_claim(&sig[..64], &digest).is_err());
         let mut bad_v = sig;
@@ -189,7 +204,7 @@ mod tests {
     #[test]
     fn a_public_key_hexes_as_its_thirty_three_compressed_bytes() {
         let (_, vk) = generate_keypair();
-        let hex = pubkey_to_hex(&vk);
+        let hex = vk.compressed_hex();
         assert_eq!(hex.len(), 66, "33 bytes, two characters each");
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
         // The compressed SEC1 form starts 02 or 03, never 04 -- that prefix is
@@ -210,8 +225,8 @@ mod tests {
     #[test]
     fn eth_address_deterministic() {
         let (_, vk) = generate_keypair();
-        let addr1 = pubkey_to_eth_address(&vk);
-        let addr2 = pubkey_to_eth_address(&vk);
+        let addr1 = vk.eth_address();
+        let addr2 = vk.eth_address();
         assert_eq!(addr1, addr2);
         assert_ne!(addr1, [0u8; 20]);
     }
@@ -219,7 +234,7 @@ mod tests {
     #[test]
     fn anvil_key_derives_known_address() {
         let sk = hex_to_signing_key(ANVIL_KEY).unwrap();
-        let addr = pubkey_to_eth_address(sk.verifying_key());
+        let addr = sk.verifying_key().eth_address();
         assert_eq!(hex::encode(addr), ANVIL_ADDR);
     }
 
@@ -227,7 +242,7 @@ mod tests {
     fn sign_eth_claim_produces_65_bytes() {
         let (sk, _) = generate_keypair();
         let digest = keccak256(b"test claim");
-        let sig = sign_eth_claim(&sk, &digest).unwrap();
+        let sig = sk.sign_eth_claim(&digest).unwrap();
         assert_eq!(sig.len(), 65);
         assert!(matches!(sig[64], 27 | 28));
     }
@@ -240,7 +255,7 @@ mod tests {
     fn sign_eth_claim_known_vector() {
         let sk = hex_to_signing_key(ANVIL_KEY).unwrap();
         let digest = keccak256(b"libid eip191 vector");
-        let sig = sign_eth_claim(&sk, &digest).unwrap();
+        let sig = sk.sign_eth_claim(&digest).unwrap();
         assert_eq!(
             hex::encode(&sig),
             "d3e3c9a6f434a15ec60ed58d80936c8180142e748ac6af44efa23d21f77671f1\
@@ -253,7 +268,7 @@ mod tests {
     fn eth_claim_roundtrip_both_v_conventions() {
         let (sk, vk) = generate_keypair();
         let digest = keccak256(b"claim");
-        let mut sig = sign_eth_claim(&sk, &digest).unwrap();
+        let mut sig = sk.sign_eth_claim(&digest).unwrap();
         // Canonical 27/28 form recovers…
         assert_eq!(recover_eth_claim(&sig, &digest).unwrap(), vk);
         // …and so does the raw 0/1 form.

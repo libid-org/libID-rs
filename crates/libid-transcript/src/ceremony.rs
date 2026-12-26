@@ -110,50 +110,55 @@ pub fn form_encode(value: &str) -> String {
     out
 }
 
-/// The token request body a profile's verifier holds the request to:
-/// `session.token_fields` in order, each as `name=value` with the value
-/// form-encoded, `&` between pairs and nothing after the last.
-///
-/// `values` holds each field's value by name, decoded, and `grant_type` is
-/// always `authorization_code`. The two lists must agree: a name the
-/// profile lists and `values` lacks is an error rather than a field left out,
-/// because the verifier compares the field list whole and a body missing one
-/// verifies nowhere; a name `values` carries and the profile does not list --
-/// or `grant_type`, which no caller chooses -- is an error rather than a
-/// value dropped, because a caller that named it meant it to be sent. An
-/// empty value is refused for the first reason.
+/// Writes the token request a profile's session sends.
 #[cfg(any(test, feature = "test-helpers"))]
-pub fn token_body(
-    session: &TokenSession,
-    values: &[(&str, &str)],
-) -> Result<String, TokenBodyError> {
-    if let Some((name, _)) = values
-        .iter()
-        .find(|(name, _)| *name == "grant_type" || !session.token_fields.contains(name))
-    {
-        return Err(TokenBodyError::UnknownField(name.to_string()));
-    }
-    let mut body = String::new();
-    for (index, name) in session.token_fields.iter().enumerate() {
-        let value = match *name {
-            "grant_type" => AUTHORIZATION_CODE_GRANT,
-            _ => values
-                .iter()
-                .find(|(field, _)| field == name)
-                .map(|(_, value)| *value)
-                .ok_or_else(|| TokenBodyError::MissingField(name.to_string()))?,
-        };
-        if value.is_empty() {
-            return Err(TokenBodyError::EmptyField(name.to_string()));
+pub trait TokenBody {
+    /// The token request body a profile's verifier holds the request to:
+    /// `token_fields` in order, each as `name=value` with the value
+    /// form-encoded, `&` between pairs and nothing after the last.
+    ///
+    /// `values` holds each field's value by name, decoded, and `grant_type` is
+    /// always `authorization_code`. The two lists must agree: a name the
+    /// profile lists and `values` lacks is an error rather than a field left out,
+    /// because the verifier compares the field list whole and a body missing one
+    /// verifies nowhere; a name `values` carries and the profile does not list --
+    /// or `grant_type`, which no caller chooses -- is an error rather than a
+    /// value dropped, because a caller that named it meant it to be sent. An
+    /// empty value is refused for the first reason.
+    fn token_body(&self, values: &[(&str, &str)]) -> Result<String, TokenBodyError>;
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl TokenBody for TokenSession {
+    fn token_body(&self, values: &[(&str, &str)]) -> Result<String, TokenBodyError> {
+        if let Some((name, _)) = values
+            .iter()
+            .find(|(name, _)| *name == "grant_type" || !self.token_fields.contains(name))
+        {
+            return Err(TokenBodyError::UnknownField(name.to_string()));
         }
-        if index > 0 {
-            body.push('&');
+        let mut body = String::new();
+        for (index, name) in self.token_fields.iter().enumerate() {
+            let value = match *name {
+                "grant_type" => AUTHORIZATION_CODE_GRANT,
+                _ => values
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, value)| *value)
+                    .ok_or_else(|| TokenBodyError::MissingField(name.to_string()))?,
+            };
+            if value.is_empty() {
+                return Err(TokenBodyError::EmptyField(name.to_string()));
+            }
+            if index > 0 {
+                body.push('&');
+            }
+            body.push_str(name);
+            body.push('=');
+            body.push_str(&form_encode(value));
         }
-        body.push_str(name);
-        body.push('=');
-        body.push_str(&form_encode(value));
+        Ok(body)
     }
-    Ok(body)
 }
 
 /// The bytes of `[0, len)` that `reveal` does not cover.
@@ -441,22 +446,6 @@ fn nonempty(found: Option<JsonMember>, field: &str) -> Result<JsonMember, Layout
 mod tests {
     use super::*;
 
-    /// The property every layout must have, checked directly rather than
-    /// inferred from the ranges looking plausible.
-    fn tiles(l: &Layout, len: usize) -> bool {
-        let mut spans: Vec<Range<usize>> =
-            l.reveal.iter().chain(l.commit.iter()).cloned().collect();
-        spans.sort_by_key(|r| r.start);
-        let mut at = 0usize;
-        for s in spans {
-            if s.start != at || s.end <= s.start {
-                return false;
-            }
-            at = s.end;
-        }
-        at == len
-    }
-
     /// The launch profiles these layouts are built for. Taking the arguments
     /// from the table rather than restating them is what makes these tests
     /// exercise the values a Platform Verifier actually compares against.
@@ -497,7 +486,7 @@ mod tests {
             let recv = format!("HTTP/1.1 200 OK\r\n\r\n{{{prefix}SECRET\"}}");
             let recv = recv.as_bytes();
             let layout = Layout::token_response(recv).unwrap();
-            assert!(tiles(&layout, recv.len()));
+            assert!(layout.tiles(recv.len()));
             let anchors = layout.anchors(recv);
             assert_eq!(&recv[anchors[0].clone()], prefix.as_bytes());
             assert_eq!(&recv[anchors[0].end..anchors[1].start], b"SECRET");
@@ -552,7 +541,7 @@ mod tests {
         ]
         .concat();
         let l = Layout::token_response(&recv).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert!(l.commit.iter().any(|c| recv[c.clone()] == *b"gh:u,A}BC"));
         // And no revealed run holds any part of it.
         for r in &l.reveal {
@@ -586,7 +575,7 @@ mod tests {
         let l = Layout::token_request(X_TOKEN_REQ).unwrap();
         assert_eq!(l.reveal, vec![0..X_TOKEN_REQ.len()]);
         assert!(l.commit.is_empty(), "X hides nothing in its token request");
-        assert!(tiles(&l, X_TOKEN_REQ.len()));
+        assert!(l.tiles(X_TOKEN_REQ.len()));
         // The verifier locates the body after exactly one head boundary.
         let headless = &X_TOKEN_REQ[..20];
         assert_eq!(
@@ -601,7 +590,7 @@ mod tests {
         let l = Layout::token_request(req).unwrap();
         assert_eq!(l.reveal, vec![0..req.len()]);
         assert!(l.commit.is_empty(), "the credential is public and revealed");
-        assert!(tiles(&l, req.len()));
+        assert!(l.tiles(req.len()));
         let revealed = &req[l.reveal[0].clone()];
         assert!(revealed.windows(8).any(|w| w == b"deadbeef"));
     }
@@ -619,16 +608,14 @@ mod tests {
 
     #[test]
     fn the_x_token_body_is_the_profile_fields_in_order() {
-        let body = token_body(
-            &x_token(),
-            &[
+        let body = x_token()
+            .token_body(&[
                 ("client_id", "myClient-1"),
                 ("code", "abc123"),
                 ("redirect_uri", "https://app.example/cb"),
                 ("code_verifier", "xyz~"),
-            ],
-        )
-        .unwrap();
+            ])
+            .unwrap();
         assert_eq!(
             body,
             "grant_type=authorization_code&client_id=myClient-1&code=abc123&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&code_verifier=xyz%7E"
@@ -637,17 +624,15 @@ mod tests {
 
     #[test]
     fn the_github_token_body_is_the_profile_fields_in_order() {
-        let body = token_body(
-            &github_token(),
-            &[
+        let body = github_token()
+            .token_body(&[
                 ("client_id", "Iv1.x"),
                 ("code", "abc"),
                 ("redirect_uri", "https://app.example/cb"),
                 ("code_verifier", "xyz"),
                 ("client_secret", "dead beef"),
-            ],
-        )
-        .unwrap();
+            ])
+            .unwrap();
         assert_eq!(
             body,
             "client_id=Iv1.x&code=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&code_verifier=xyz&client_secret=dead+beef"
@@ -657,11 +642,11 @@ mod tests {
     #[test]
     fn a_field_the_caller_cannot_answer_is_an_error() {
         assert_eq!(
-            token_body(&github_token(), &[("client_id", "Iv1.x")]),
+            github_token().token_body(&[("client_id", "Iv1.x")]),
             Err(TokenBodyError::MissingField("code".into()))
         );
         assert_eq!(
-            token_body(&x_token(), &[("client_id", "")]),
+            x_token().token_body(&[("client_id", "")]),
             Err(TokenBodyError::EmptyField("client_id".into()))
         );
     }
@@ -677,7 +662,7 @@ mod tests {
         let with = |extra| {
             let mut values = x.to_vec();
             values.push(extra);
-            token_body(&x_token(), &values)
+            x_token().token_body(&values)
         };
         assert_eq!(
             with(("client_secret", "never sent")),
@@ -698,7 +683,7 @@ mod tests {
         let recv: &[u8] =
             b"HTTP/1.1 200 OK\r\n\r\n{\"token_type\":\"bearer\",\"access_token\":\"SECRETBEARER\"}";
         let l = Layout::token_response(recv).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert_eq!(l.revealed(recv), [&b"\"access_token\":\""[..], b"\""]);
         // The bearer is committed, between the two anchors.
         assert!(l.commit.iter().any(|c| recv[c.clone()] == *b"SECRETBEARER"));
@@ -708,7 +693,7 @@ mod tests {
     fn the_identity_request_commits_only_the_bearer() {
         let sent: &[u8] = b"GET /2/users/me HTTP/1.1\r\nhost: api.x.com\r\nauthorization: Bearer TOKENVALUE\r\nconnection: close\r\n\r\n";
         let l = Layout::identity_request(sent).unwrap();
-        assert!(tiles(&l, sent.len()));
+        assert!(l.tiles(sent.len()));
         assert_eq!(l.commit.len(), 1, "exactly one credential is hidden");
         assert_eq!(sent[l.commit[0].clone()].to_vec(), b"TOKENVALUE".to_vec());
         // And the framing bytes the verifier compares are revealed.
@@ -765,6 +750,31 @@ mod tests {
     }
 
     impl Layout {
+        /// The property every layout must have, checked directly rather than
+        /// inferred from the ranges looking plausible.
+        fn tiles(&self, len: usize) -> bool {
+            let mut spans: Vec<Range<usize>> = self
+                .reveal
+                .iter()
+                .chain(self.commit.iter())
+                .cloned()
+                .collect();
+            spans.sort_by_key(|r| r.start);
+            let mut at = 0usize;
+            for s in spans {
+                if s.start != at || s.end <= s.start {
+                    return false;
+                }
+                at = s.end;
+            }
+            at == len
+        }
+
+        /// The committed bytes, in offset order.
+        fn committed<'a>(&self, recv: &'a [u8]) -> Vec<&'a [u8]> {
+            self.commit.iter().map(|r| &recv[r.clone()]).collect()
+        }
+
         /// A response layout's reveals after its frame, the status line and
         /// the head boundary, which every response layout reveals first.
         pub(crate) fn anchors(&self, recv: &[u8]) -> &[Range<usize>] {
@@ -784,22 +794,17 @@ mod tests {
         }
     }
 
-    /// The committed bytes, in offset order.
-    fn committed<'a>(l: &Layout, recv: &'a [u8]) -> Vec<&'a [u8]> {
-        l.commit.iter().map(|r| &recv[r.clone()]).collect()
-    }
-
     #[test]
     fn the_identity_response_reveals_only_the_anchors() {
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"data\":{\"id\":\"2244994945\",\"name\":\"Al\",\"username\":\"Alice_1\"}}";
         let l = Layout::identity_response(recv, &x_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert_eq!(
             l.revealed(recv),
             [&b"\"id\":\""[..], b"\"", b"\"username\":\"", b"\""]
         );
         // Each value is its own commitment, exactly as the wire carries it.
-        let hidden = committed(&l, recv);
+        let hidden = l.committed(recv);
         assert!(hidden.contains(&&b"2244994945"[..]), "{hidden:?}");
         assert!(hidden.contains(&&b"Alice_1"[..]), "{hidden:?}");
     }
@@ -832,12 +837,12 @@ mod tests {
         // committed digits are the whole number.
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"login\":\"octocat\",\"id\":583231,\"node_id\":\"MDQ=\"}";
         let l = Layout::identity_response(recv, &github_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert_eq!(
             l.revealed(recv),
             [&b"\"login\":\""[..], b"\"", b"\"id\":", b","]
         );
-        let hidden = committed(&l, recv);
+        let hidden = l.committed(recv);
         assert!(hidden.contains(&&b"octocat"[..]), "{hidden:?}");
         assert!(hidden.contains(&&b"583231"[..]), "{hidden:?}");
     }
@@ -850,7 +855,7 @@ mod tests {
         // half of GitHub's honest responses.
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"login\":\"octocat\",\"id\":583231}";
         let l = Layout::identity_response(recv, &github_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert_eq!(l.revealed(recv)[2..], [&b"\"id\":"[..], b"}"]);
     }
 
@@ -910,7 +915,7 @@ mod tests {
         // `Layout::revealing`.
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"username\":\"alice\",\"id\":\"7\"}";
         let l = Layout::identity_response(recv, &x_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert_eq!(
             l.revealed(recv),
             [&b"\"username\":\""[..], b"\"", b"\"id\":\"", b"\""]
@@ -923,7 +928,7 @@ mod tests {
         // two values reaches the chain.
         let recv: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"7\",\"name\":\"Al\",\"username\":\"alice\"}";
         let l = Layout::identity_response(recv, &x_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert!(!l.commit.is_empty(), "the rest of the response is hidden");
         for r in &l.reveal {
             assert!(
@@ -997,7 +1002,7 @@ mod tests {
         let members = IdentityMembers::in_response(recv, &github_identity()).unwrap();
         assert_eq!(&recv[members.id.value.clone()], b"583231");
         let l = Layout::identity_response(recv, &github_identity()).unwrap();
-        assert!(tiles(&l, recv.len()));
+        assert!(l.tiles(recv.len()));
         assert!(l.commit.contains(&members.id.value));
         assert!(l
             .reveal

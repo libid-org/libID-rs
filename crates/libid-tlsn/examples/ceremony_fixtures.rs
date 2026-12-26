@@ -32,14 +32,13 @@ use http_body_util::{
 use hyper::{
     body::Bytes,
     client::conn::http1,
-    http::uri::Parts,
 };
 use hyper_util::rt::TokioIo;
 use libid_crypto::{
     hex_to_signing_key,
     keccak256,
-    pubkey_to_eth_address,
-    sign_eth_claim,
+    EthClaimSigner,
+    EthPublicKey,
 };
 use libid_tlsn::{
     attest::{
@@ -52,8 +51,8 @@ use libid_transcript::{
     attestation::AttestedData,
     ceremony::{
         profiles,
-        token_body,
         Layout,
+        TokenBody,
     },
     AttestationWire,
 };
@@ -102,18 +101,26 @@ use witness::{
 /// The clock the contract suites warp to.
 const T0: u64 = 1_770_000_000;
 
-/// The same rewrite `prover_generic` applies before sending: the wire
-/// carries the request-target in origin-form.
-fn origin_form<B>(request: &mut hyper::Request<B>) {
-    let target = match request.uri().path_and_query() {
-        Some(path) => {
-            let mut parts = Parts::default();
-            parts.path_and_query = Some(path.clone());
-            hyper::Uri::from_parts(parts).expect("origin-form")
-        }
-        None => hyper::Uri::default(),
-    };
-    *request.uri_mut() = target;
+/// The form a request goes on the wire in.
+trait OriginForm {
+    /// The same rewrite `prover_generic` applies before sending: the wire
+    /// carries the request-target in origin-form.
+    fn set_origin_form(&mut self);
+}
+
+impl<B> OriginForm for hyper::Request<B> {
+    fn set_origin_form(&mut self) {
+        let target = match self.uri().path_and_query() {
+            Some(_) => {
+                let mut parts = self.uri().clone().into_parts();
+                parts.scheme = None;
+                parts.authority = None;
+                hyper::Uri::from_parts(parts).expect("origin-form")
+            }
+            None => hyper::Uri::default(),
+        };
+        *self.uri_mut() = target;
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -134,42 +141,47 @@ fn declared_length(head: &[u8]) -> usize {
         .unwrap()
 }
 
-/// Drive `request` through hyper's http1 client over an in-memory pipe and
-/// answer it with `response`. Returns the bytes the client put on the wire.
-async fn exchange(
-    mut request: hyper::Request<Full<Bytes>>,
-    response: Vec<u8>,
-) -> Vec<u8> {
-    origin_form(&mut request);
-    let (client_io, mut server_io) = duplex(1 << 16);
-    let server = tokio::spawn(async move {
-        let mut sent = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = server_io.read(&mut buf).await.expect("read");
-            if n == 0 {
-                break;
-            }
-            sent.extend_from_slice(&buf[..n]);
-            if let Some(at) = find(&sent, b"\r\n\r\n") {
-                if sent.len() >= at + 4 + declared_length(&sent[..at]) {
+/// Puts a request on the wire.
+trait Exchange {
+    /// Drive the request through hyper's http1 client over an in-memory pipe
+    /// and answer it with `response`. Returns the bytes the client put on the
+    /// wire.
+    async fn exchange(self, response: Vec<u8>) -> Vec<u8>;
+}
+
+impl Exchange for hyper::Request<Full<Bytes>> {
+    async fn exchange(mut self, response: Vec<u8>) -> Vec<u8> {
+        self.set_origin_form();
+        let (client_io, mut server_io) = duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut sent = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = server_io.read(&mut buf).await.expect("read");
+                if n == 0 {
                     break;
                 }
+                sent.extend_from_slice(&buf[..n]);
+                if let Some(at) = find(&sent, b"\r\n\r\n") {
+                    if sent.len() >= at + 4 + declared_length(&sent[..at]) {
+                        break;
+                    }
+                }
             }
-        }
-        server_io.write_all(&response).await.expect("write");
-        server_io.shutdown().await.expect("shutdown");
-        sent
-    });
-    let (mut sender, connection) = http1::handshake(TokioIo::new(client_io))
-        .await
-        .expect("handshake");
-    let connection = tokio::spawn(connection);
-    let answer = sender.send_request(request).await.expect("send");
-    assert_eq!(answer.status(), 200);
-    let _ = answer.into_body().collect().await.expect("body");
-    let _ = connection.await;
-    server.await.expect("server")
+            server_io.write_all(&response).await.expect("write");
+            server_io.shutdown().await.expect("shutdown");
+            sent
+        });
+        let (mut sender, connection) = http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("handshake");
+        let connection = tokio::spawn(connection);
+        let answer = sender.send_request(self).await.expect("send");
+        assert_eq!(answer.status(), 200);
+        let _ = answer.into_body().collect().await.expect("body");
+        let _ = connection.await;
+        server.await.expect("server")
+    }
 }
 
 fn request(
@@ -343,26 +355,25 @@ async fn main() {
         .into();
     std::fs::create_dir_all(&out).expect("output directory");
     let key = hex_to_signing_key(NOTARY_KEY).expect("notary key");
-    let notary = hex0x(&pubkey_to_eth_address(key.verifying_key()));
-    let sign = |digest: &[u8; 32]| sign_eth_claim(&key, digest).expect("sign");
+    let notary = hex0x(&key.verifying_key().eth_address());
+    let sign = |digest: &[u8; 32]| key.sign_eth_claim(digest).expect("sign");
     let verifier = code_verifier();
     let submission = Submission::of(&notary);
 
     // ── X: the browser's two sessions ────────────────────────────────
     let x = profiles::X;
-    let body = token_body(
-        &x.token.unwrap(),
-        &[
+    let body = x
+        .token
+        .unwrap()
+        .token_body(&[
             ("client_id", "myClient-1"),
             ("code", "abc123"),
             ("redirect_uri", "https://app.example/cb"),
             ("code_verifier", &verifier),
-        ],
-    )
-    .expect("x token body");
+        ])
+        .expect("x token body");
     // As `buildTokenRequest` sets them, `content-length` third and its own.
-    let sent = exchange(
-        request(
+    let sent = request(
             "POST",
             "https://api.x.com/2/oauth2/token",
             &[
@@ -373,7 +384,7 @@ async fn main() {
                 ("Connection", "close".into()),
             ],
             &body,
-        ),
+        ).exchange(
         answer(
             "application/json;charset=utf-8",
             r#"{"token_type":"bearer","expires_in":7200,"access_token":"VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg","scope":"users.read tweet.read"}"#,
@@ -400,23 +411,21 @@ async fn main() {
         // Mixed case, so the fixture exercises the circuit's fold.
         r#"{"data":{"id":"2244994945","name":"Al Ice","username":"Alice_1"}}"#,
     );
-    let sent = exchange(
-        request(
-            "GET",
-            "https://api.x.com/2/users/me",
-            &[
-                (
-                    "Authorization",
-                    "Bearer VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg".into(),
-                ),
-                ("Accept", "application/json".into()),
-                ("Host", "api.x.com".into()),
-                ("Connection", "close".into()),
-            ],
-            "",
-        ),
-        recv.clone(),
+    let sent = request(
+        "GET",
+        "https://api.x.com/2/users/me",
+        &[
+            (
+                "Authorization",
+                "Bearer VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg".into(),
+            ),
+            ("Accept", "application/json".into()),
+            ("Host", "api.x.com".into()),
+            ("Connection", "close".into()),
+        ],
+        "",
     )
+    .exchange(recv.clone())
     .await;
     let identity = build(
         "x identity",
@@ -444,9 +453,10 @@ async fn main() {
 
     // ── GitHub: the token exchange, the browser's identity read ──────
     let github = profiles::GITHUB;
-    let body = token_body(
-        &github.token.unwrap(),
-        &[
+    let body = github
+        .token
+        .unwrap()
+        .token_body(&[
             ("client_id", "Iv1.8a61f9b3a7aba766"),
             ("code", "abc123"),
             ("redirect_uri", "https://app.example/cb"),
@@ -455,28 +465,25 @@ async fn main() {
                 "client_secret",
                 "0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
-        ],
-    )
-    .expect("github token body");
+        ])
+        .expect("github token body");
     let recv = answer(
         "application/json; charset=utf-8",
         r#"{"access_token":"gho_VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg","token_type":"bearer","scope":""}"#,
     );
     // The exchange's headers, lowercase; hyper appends the length.
-    let sent = exchange(
-        request(
-            "POST",
-            "https://github.com/login/oauth/access_token",
-            &[
-                ("host", "github.com".into()),
-                ("content-type", "application/x-www-form-urlencoded".into()),
-                ("accept", "application/json".into()),
-                ("connection", "close".into()),
-            ],
-            &body,
-        ),
-        recv.clone(),
+    let sent = request(
+        "POST",
+        "https://github.com/login/oauth/access_token",
+        &[
+            ("host", "github.com".into()),
+            ("content-type", "application/x-www-form-urlencoded".into()),
+            ("accept", "application/json".into()),
+            ("connection", "close".into()),
+        ],
+        &body,
     )
+    .exchange(recv.clone())
     .await;
     let token = build(
         "github token",
@@ -499,25 +506,23 @@ async fn main() {
         "{\n  \"login\": \"OctoCat\",\n  \"id\": 583231,\n  \"node_id\": \"MDQ6VXNlcjU4MzIzMQ==\",\n  \"avatar_url\": \"https://avatars.githubusercontent.com/u/583231?v=4\",\n  \"type\": \"User\",\n  \"name\": \"The Octocat\"\n}",
     );
     // As `identityRequest` sets them, the browser's own user-agent among them.
-    let sent = exchange(
-        request(
-            "GET",
-            "https://api.github.com/user",
-            &[
-                ("Host", "api.github.com".into()),
-                (
-                    "Authorization",
-                    "Bearer gho_VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg".into(),
-                ),
-                ("Accept", "application/vnd.github+json".into()),
-                ("User-Agent", BROWSER_AGENT.into()),
-                ("X-GitHub-Api-Version", "2022-11-28".into()),
-                ("Connection", "close".into()),
-            ],
-            "",
-        ),
-        recv.clone(),
+    let sent = request(
+        "GET",
+        "https://api.github.com/user",
+        &[
+            ("Host", "api.github.com".into()),
+            (
+                "Authorization",
+                "Bearer gho_VGhpcyBpcyBub3QgYSByZWFsIGJlYXJlcg".into(),
+            ),
+            ("Accept", "application/vnd.github+json".into()),
+            ("User-Agent", BROWSER_AGENT.into()),
+            ("X-GitHub-Api-Version", "2022-11-28".into()),
+            ("Connection", "close".into()),
+        ],
+        "",
     )
+    .exchange(recv.clone())
     .await;
     let identity = build(
         "github identity",

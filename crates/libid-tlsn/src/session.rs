@@ -4,7 +4,6 @@ use http_body_util::BodyExt;
 use hyper::{
     body::Bytes,
     client::conn::http1,
-    http::uri::Parts,
     StatusCode,
 };
 use hyper_util::rt::TokioIo;
@@ -204,44 +203,55 @@ fn commitment_past_the_session(
     })
 }
 
-/// What this session commits to, and under which hash.
-///
-/// Split out of `prover_generic` so the algorithm is assertable without an
-/// MPC session: the config is the only place the choice is made, and it is
-/// made here rather than by a caller, because `select_layout` hands back
-/// ranges and no algorithm.
-fn transcript_commit_config(
-    transcript: &Transcript,
-    sent: &[std::ops::Range<usize>],
-    recv: &[std::ops::Range<usize>],
-) -> Result<TranscriptCommitConfig> {
-    let mut builder = TranscriptCommitConfig::builder(transcript);
-    // REQ-COMMON-38. The notarization library defaults to BLAKE3 and the
-    // Proving Circuit computes SHA-256, so a prover left on that default
-    // produces commitments the circuit cannot open -- and which
-    // `AttestedData::from_observed` refuses, after a whole MPC-TLS session has
-    // been paid for. It is set here because `select_layout` hands back ranges
-    // and no algorithm, so no caller can correct it.
-    builder.default_kind(TranscriptCommitmentKind::Hash {
-        alg: HashAlgId::SHA256,
-    });
-    for range in sent {
-        builder
-            .commit_sent(range)
-            .map_err(|e| Error::MpcTlsFailed {
-                detail: format!("commit sent: {e}"),
-            })?;
+/// Commits to ranges of a transcript.
+trait Commits {
+    /// What this session commits to, and under which hash.
+    ///
+    /// Split out of `prover_generic` so the algorithm is assertable without an
+    /// MPC session: the config is the only place the choice is made, and it is
+    /// made here rather than by a caller, because `select_layout` hands back
+    /// ranges and no algorithm.
+    fn commit_config(
+        &self,
+        sent: &[std::ops::Range<usize>],
+        recv: &[std::ops::Range<usize>],
+    ) -> Result<TranscriptCommitConfig>;
+}
+
+impl Commits for Transcript {
+    fn commit_config(
+        &self,
+        sent: &[std::ops::Range<usize>],
+        recv: &[std::ops::Range<usize>],
+    ) -> Result<TranscriptCommitConfig> {
+        let mut builder = TranscriptCommitConfig::builder(self);
+        // REQ-COMMON-38. The notarization library defaults to BLAKE3 and the
+        // Proving Circuit computes SHA-256, so a prover left on that default
+        // produces commitments the circuit cannot open -- and which
+        // `AttestedData::from_observed` refuses, after a whole MPC-TLS session has
+        // been paid for. It is set here because `select_layout` hands back ranges
+        // and no algorithm, so no caller can correct it.
+        builder.default_kind(TranscriptCommitmentKind::Hash {
+            alg: HashAlgId::SHA256,
+        });
+        for range in sent {
+            builder
+                .commit_sent(range)
+                .map_err(|e| Error::MpcTlsFailed {
+                    detail: format!("commit sent: {e}"),
+                })?;
+        }
+        for range in recv {
+            builder
+                .commit_recv(range)
+                .map_err(|e| Error::MpcTlsFailed {
+                    detail: format!("commit recv: {e}"),
+                })?;
+        }
+        builder.build().map_err(|e| Error::MpcTlsFailed {
+            detail: format!("transcript commit config: {e}"),
+        })
     }
-    for range in recv {
-        builder
-            .commit_recv(range)
-            .map_err(|e| Error::MpcTlsFailed {
-                detail: format!("commit recv: {e}"),
-            })?;
-    }
-    builder.build().map_err(|e| Error::MpcTlsFailed {
-        detail: format!("transcript commit config: {e}"),
-    })
 }
 
 /// A phase boundary of a prover session, in the order they occur.
@@ -314,31 +324,39 @@ pub struct VerifierResult<T> {
     pub recovered_io: T,
 }
 
-/// Rewrite the request's URI to origin-form before it goes on the wire.
-///
-/// `hyper::client::conn::http1` writes the request-target exactly as the
-/// `Uri` displays (`Client::encode` in `proto/h1/role.rs`); only hyper-util's
-/// pooled client rewrites it, and [`prover_generic`] drives a raw connection.
-/// A caller hands us an absolute URI because that is where the host comes
-/// from, so left alone the request line would read
-/// `GET https://www.googleapis.com/oauth2/v3/certs HTTP/1.1` -- valid HTTP,
-/// but not the origin-form line the Platform Verifiers and `GoogleJwtRoots`
-/// pin, so the session would be refused on chain.
-///
-/// Only the URI changes: the `Host` header the caller set stays as it is.
-fn origin_form<B>(request: &mut hyper::Request<B>) -> Result<()> {
-    let target = match request.uri().path_and_query() {
-        Some(path) => {
-            let mut parts = Parts::default();
-            parts.path_and_query = Some(path.clone());
-            hyper::Uri::from_parts(parts).map_err(|e| Error::MpcTlsFailed {
-                detail: format!("origin-form request-target: {e}"),
-            })?
-        }
-        None => hyper::Uri::default(),
-    };
-    *request.uri_mut() = target;
-    Ok(())
+/// The form a request goes on the wire in.
+trait OriginForm {
+    /// Rewrite the request's URI to origin-form before it goes on the wire.
+    ///
+    /// `hyper::client::conn::http1` writes the request-target exactly as the
+    /// `Uri` displays (`Client::encode` in `proto/h1/role.rs`); only hyper-util's
+    /// pooled client rewrites it, and [`prover_generic`] drives a raw connection.
+    /// A caller hands us an absolute URI because that is where the host comes
+    /// from, so left alone the request line would read
+    /// `GET https://www.googleapis.com/oauth2/v3/certs HTTP/1.1` -- valid HTTP,
+    /// but not the origin-form line the Platform Verifiers and `GoogleJwtRoots`
+    /// pin, so the session would be refused on chain.
+    ///
+    /// Only the URI changes: the `Host` header the caller set stays as it is.
+    fn set_origin_form(&mut self) -> Result<()>;
+}
+
+impl<B> OriginForm for hyper::Request<B> {
+    fn set_origin_form(&mut self) -> Result<()> {
+        let target = match self.uri().path_and_query() {
+            Some(_) => {
+                let mut parts = self.uri().clone().into_parts();
+                parts.scheme = None;
+                parts.authority = None;
+                hyper::Uri::from_parts(parts).map_err(|e| Error::MpcTlsFailed {
+                    detail: format!("origin-form request-target: {e}"),
+                })?
+            }
+            None => hyper::Uri::default(),
+        };
+        *self.uri_mut() = target;
+        Ok(())
+    }
 }
 
 /// Run the MPC-TLS prover with arbitrary API parameters.
@@ -374,7 +392,7 @@ fn origin_form<B>(request: &mut hyper::Request<B>) -> Result<()> {
 ///
 /// The request's URI must be absolute -- the host names the server -- but the
 /// wire carries the request-target in origin-form (`GET /path?query HTTP/1.1`),
-/// which is the line every verifier pins. See [`origin_form`].
+/// which is the line every verifier pins. See [`OriginForm`].
 #[instrument(skip_all)]
 pub async fn prover_generic<T, S, F>(
     socket: T,
@@ -399,7 +417,7 @@ where
     let api_host = api_host.as_str();
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    origin_form(&mut request)?;
+    request.set_origin_form()?;
 
     let session = Session::new(socket.compat());
     let (driver, mut handle) = session.split();
@@ -526,11 +544,8 @@ where
 
         let notary_sent_ranges = sent_layout.reveal.clone();
 
-        let transcript_commit = transcript_commit_config(
-            &transcript,
-            &sent_layout.commit,
-            &recv_layout.commit,
-        )?;
+        let transcript_commit =
+            transcript.commit_config(&sent_layout.commit, &recv_layout.commit)?;
 
         let mut prove_config = ProveConfig::builder(&transcript);
         prove_config.server_identity();
@@ -906,9 +921,9 @@ mod tests {
             Transcript::new(b"GET / HTTP/1.1\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\nx");
         // Two ranges per direction: the algorithm is per commitment, so one
         // range could not tell a default applied once from one applied to each.
-        let config =
-            transcript_commit_config(&transcript, &[0..4, 6..10], &[0..4, 6..10])
-                .expect("the ranges are inside the transcript");
+        let config = transcript
+            .commit_config(&[0..4, 6..10], &[0..4, 6..10])
+            .expect("the ranges are inside the transcript");
 
         let algs: Vec<_> = config.iter_hash().map(|(_, alg)| *alg).collect();
         assert_eq!(algs.len(), 4, "two commitments per direction");
@@ -988,21 +1003,21 @@ mod tests {
     #[test]
     fn origin_form_keeps_path_and_query() {
         let mut request = request("https://www.googleapis.com/p?q=1");
-        origin_form(&mut request).expect("origin-form");
+        request.set_origin_form().expect("origin-form");
         assert_eq!(request.uri().to_string(), "/p?q=1");
     }
 
     #[test]
     fn origin_form_keeps_a_bare_path() {
         let mut request = request("https://www.googleapis.com/p");
-        origin_form(&mut request).expect("origin-form");
+        request.set_origin_form().expect("origin-form");
         assert_eq!(request.uri().to_string(), "/p");
     }
 
     #[test]
     fn origin_form_leaves_the_host_header_alone() {
         let mut request = request("https://www.googleapis.com/oauth2/v3/certs");
-        origin_form(&mut request).expect("origin-form");
+        request.set_origin_form().expect("origin-form");
         assert_eq!(request.uri().host(), None);
         assert_eq!(
             request.headers().get("Host").map(|v| v.as_bytes()),
