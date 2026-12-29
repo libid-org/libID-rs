@@ -881,41 +881,34 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::{
-        io::duplex,
-        runtime::Builder,
-        time::{
-            sleep,
-            timeout,
+        io::{
+            duplex,
+            AsyncReadExt,
         },
+        time::timeout,
     };
 
     /// The caller drops the session after its set-up, while the driver still
     /// waits for the peer to close.
-    #[test]
-    fn the_driver_ends_with_its_session_on_every_path() {
-        // Its only task is the driver, so `num_alive_tasks` counts nothing else.
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("build runtime");
-        let _peer = runtime.block_on(async {
-            let (peer, socket) = duplex(1 << 16);
-            let (driver, handle) = Driver::spawn(socket);
-            let established = AtomicBool::new(true);
-            let setup = async {
-                handle.close();
-                Ok(())
-            };
-            let run = driver.run(&established, setup);
-            timeout(Duration::from_millis(500), run)
-                .await
-                .expect_err("the driver waits for the peer");
-            // Time for the aborted task to unwind.
-            sleep(Duration::from_millis(500)).await;
-            peer
-        });
-        assert_eq!(runtime.metrics().num_alive_tasks(), 0);
+    #[tokio::test]
+    async fn the_driver_ends_with_its_session_on_every_path() {
+        let (mut peer, socket) = duplex(1 << 16);
+        let (driver, handle) = Driver::spawn(socket);
+        let established = AtomicBool::new(true);
+        let setup = async {
+            handle.close();
+            Ok(())
+        };
+        let run = driver.run(&established, setup);
+        timeout(Duration::from_millis(500), run)
+            .await
+            .expect_err("the driver waits for the peer");
+        // The driver holds the other end of the socket, so the peer reads to
+        // the end only once its task is gone.
+        timeout(Duration::from_secs(10), peer.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the driver ends")
+            .expect("read what the driver sent");
     }
 
     fn request(uri: &str) -> hyper::Request<()> {
