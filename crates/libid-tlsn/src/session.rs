@@ -105,8 +105,9 @@ pub const MAX_RECV_DATA: usize = 1 << 15;
 /// the spawned driver running unsupervised — each aborted connection (e.g. a
 /// kubelet `tcpSocket` health probe) then retains the task and its MPC
 /// buffers. With this guard, cancellation is the default on every exit path,
-/// including panics and the caller dropping the session future; the success
-/// path opts out by taking the handle back to join it.
+/// including panics and the caller dropping the session future. The success
+/// path joins the task through [`AbortOnDrop::handle_mut`], so the guard holds
+/// during that wait too.
 ///
 /// Public because every service that drives a session alongside a spawned
 /// task -- a relay pump, a connection driver -- needs the same guard, and a
@@ -119,12 +120,15 @@ impl<T> AbortOnDrop<T> {
         Self(Some(handle))
     }
 
-    /// The wrapped handle, for polling the task without disarming the guard.
+    /// The wrapped handle, for polling or joining the task without disarming the
+    /// guard.
     pub fn handle_mut(&mut self) -> &mut JoinHandle<T> {
         self.0.as_mut().expect("handle present until into_inner")
     }
 
-    /// Disarm the guard and hand the handle back for joining.
+    /// Disarm the guard and hand the handle back. The task outlives a caller
+    /// that drops the handle: to join it under the guard, await
+    /// [`handle_mut`](Self::handle_mut).
     pub fn into_inner(mut self) -> JoinHandle<T> {
         self.0.take().expect("handle present until into_inner")
     }
@@ -200,7 +204,7 @@ impl<T: AsyncWrite + AsyncRead + Send + Unpin + 'static> Driver<T> {
 
         let driver_res = match finished {
             Some(res) => res,
-            None => self.0.into_inner().await,
+            None => self.0.handle_mut().await,
         };
         let recovered = driver_res
             .map_err(|e| Error::MpcTlsFailed {
@@ -534,7 +538,7 @@ where
         info!("TLS handshake complete");
         on_progress(ProverStep::TlsHandshakeComplete);
 
-        let prover_task = AbortOnDrop::new(tokio::spawn(prover.into_future()));
+        let mut prover_task = AbortOnDrop::new(tokio::spawn(prover.into_future()));
         let (mut sender, conn) = http1::handshake(TokioIo::new(tls.compat()))
             .await
             .map_err(|e| Error::MpcTlsFailed {
@@ -574,7 +578,7 @@ where
         on_progress(ProverStep::PlatformDataFetched);
 
         let mut prover = prover_task
-            .into_inner()
+            .handle_mut()
             .await
             .map_err(|e| Error::MpcTlsFailed {
                 detail: format!("prover task join: {e}"),
@@ -875,6 +879,45 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::duplex,
+        runtime::Builder,
+        time::{
+            sleep,
+            timeout,
+        },
+    };
+
+    /// The caller drops the session after its set-up, while the driver still
+    /// waits for the peer to close.
+    #[test]
+    fn the_driver_ends_with_its_session_on_every_path() {
+        // Its only task is the driver, so `num_alive_tasks` counts nothing else.
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let _peer = runtime.block_on(async {
+            let (peer, socket) = duplex(1 << 16);
+            let (driver, mut handle) = Driver::spawn(socket);
+            let established = AtomicBool::new(true);
+            let setup = async {
+                handle.close();
+                Ok(())
+            };
+            let run = driver.run(&established, setup);
+            timeout(Duration::from_millis(500), run)
+                .await
+                .err()
+                .expect("the driver waits for the peer");
+            // Time for the aborted task to unwind.
+            sleep(Duration::from_millis(500)).await;
+            peer
+        });
+        assert_eq!(runtime.metrics().num_alive_tasks(), 0);
+    }
 
     fn request(uri: &str) -> hyper::Request<()> {
         hyper::Request::builder()
