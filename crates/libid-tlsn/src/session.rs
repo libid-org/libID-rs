@@ -9,7 +9,10 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use libid_transcript::ceremony::Layout;
 use std::{
-    future::IntoFuture,
+    future::{
+        Future,
+        IntoFuture,
+    },
     sync::atomic::{
         AtomicBool,
         Ordering,
@@ -59,6 +62,7 @@ use tlsn::{
         RootCertStore,
     },
     Session,
+    SessionHandle,
 };
 use tokio::{
     io::{
@@ -148,6 +152,65 @@ fn driver_finished_early<T, E: std::fmt::Display>(
         Err(e) => format!("driver task join: {e}"),
     };
     Error::MpcTlsFailed { detail }
+}
+
+/// A session's driver, spawned: the task that moves the session's bytes. Every
+/// exit path of a session — each `?`, panics, the caller dropping its future —
+/// aborts it instead of detaching it.
+struct Driver<T>(AbortOnDrop<std::result::Result<Compat<T>, tlsn::Error>>);
+
+impl<T: AsyncWrite + AsyncRead + Send + Unpin + 'static> Driver<T> {
+    /// Starts a session over `socket`.
+    fn spawn(socket: T) -> (Self, SessionHandle) {
+        let (driver, handle) = Session::new(socket.compat()).split();
+        (Self(AbortOnDrop::new(tokio::spawn(driver))), handle)
+    }
+
+    /// Runs `setup` to its end beside the driver; answers what it gave, and the
+    /// socket.
+    ///
+    /// `setup` sets `established` once the session has run. Before that, the
+    /// driver finishing means the connection died under the session (e.g. a
+    /// health probe that connected and immediately closed): a protocol request
+    /// already submitted to it may then never resolve, so this fails instead of
+    /// pending forever. After, it means the peer closed the mux, which is how a
+    /// session ends.
+    async fn run<S>(
+        mut self,
+        established: &AtomicBool,
+        setup: impl Future<Output = Result<S>>,
+    ) -> Result<(S, T)> {
+        tokio::pin!(setup);
+        let mut finished = None;
+        let set_up = tokio::select! {
+            biased;
+            res = &mut setup => res?,
+            driver_res = self.0.handle_mut() => {
+                if !established.load(Ordering::Acquire) {
+                    return Err(driver_finished_early(driver_res));
+                }
+                // The peer closed the mux as its last act while this side was
+                // still finishing. Let setup complete and keep the driver's
+                // result: a finished handle cannot be polled a second time. Not a
+                // `select!` precondition, which is evaluated once, on entry.
+                finished = Some(driver_res);
+                (&mut setup).await?
+            }
+        };
+
+        let driver_res = match finished {
+            Some(res) => res,
+            None => self.0.into_inner().await,
+        };
+        let recovered = driver_res
+            .map_err(|e| Error::MpcTlsFailed {
+                detail: format!("driver task join: {e}"),
+            })?
+            .map_err(|e| Error::MpcTlsFailed {
+                detail: format!("driver task: {e}"),
+            })?;
+        Ok((set_up, recovered.into_inner()))
+    }
 }
 
 /// The WebPKI root store both sides validate server certificates against.
@@ -419,17 +482,8 @@ where
     let path = request.uri().path().to_string();
     request.set_origin_form()?;
 
-    let session = Session::new(socket.compat());
-    let (driver, mut handle) = session.split();
-    // Guarded spawn: every exit path below — each `?`, panics, the caller
-    // dropping this future — aborts the driver instead of detaching it.
-    let mut driver_task = AbortOnDrop::new(tokio::spawn(driver));
-
-    // Set once the session has run. Before that, the driver finishing means the
-    // connection died under the session; after, it means the peer closed the
-    // mux, which is how a session ends.
+    let (driver, mut handle) = Driver::spawn(socket);
     let established = AtomicBool::new(false);
-    let established = &established;
     let setup = async {
         info!("Setting up MPC-TLS");
         let prover = handle
@@ -660,41 +714,8 @@ where
 
         Ok((body, secrets, commitment_openings))
     };
-    tokio::pin!(setup);
-
-    // Race setup against the driver. The driver only finishes early when the
-    // connection to the verifier died under the session — a protocol request
-    // already submitted to it may then never resolve, so fail instead of
-    // pending forever.
-    let mut finished_driver = None;
-    let (body, secrets, commitment_openings) = tokio::select! {
-        biased;
-        res = &mut setup => res?,
-        driver_res = driver_task.handle_mut() => {
-            if !established.load(Ordering::Acquire) {
-                return Err(driver_finished_early(driver_res));
-            }
-            // The peer closed the mux as its last act while this side was
-            // still finishing. Let setup complete and keep the driver's
-            // result: a finished handle cannot be polled a second time. Not a
-            // `select!` precondition, which is evaluated once, on entry.
-            finished_driver = Some(driver_res);
-            (&mut setup).await?
-        }
-    };
-
-    let driver_res = match finished_driver {
-        Some(res) => res,
-        None => driver_task.into_inner().await,
-    };
-    let recovered_compat: Compat<T> = driver_res
-        .map_err(|e| Error::MpcTlsFailed {
-            detail: format!("driver task join: {e}"),
-        })?
-        .map_err(|e| Error::MpcTlsFailed {
-            detail: format!("driver task: {e}"),
-        })?;
-    let recovered_io = recovered_compat.into_inner();
+    let ((body, secrets, commitment_openings), recovered_io) =
+        driver.run(&established, setup).await?;
 
     Ok(ProverResult {
         response_body: body.to_vec(),
@@ -709,17 +730,8 @@ where
 pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>(
     socket: T,
 ) -> Result<VerifierResult<T>> {
-    let session = Session::new(socket.compat());
-    let (driver, mut handle) = session.split();
-    // Guarded spawn: every exit path below — each `?`, panics, the caller
-    // dropping this future — aborts the driver instead of detaching it.
-    let mut driver_task = AbortOnDrop::new(tokio::spawn(driver));
-
-    // Set once the session has run. Before that, the driver finishing means the
-    // connection died under the session; after, it means the peer closed the
-    // mux, which is how a session ends.
+    let (driver, mut handle) = Driver::spawn(socket);
     let established = AtomicBool::new(false);
-    let established = &established;
     let setup = async {
         let verifier = handle
             .new_verifier(
@@ -848,41 +860,8 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>
             transcript_commitments,
         ))
     };
-    tokio::pin!(setup);
-
-    // Race setup against the driver. The driver only finishes early when the
-    // connection died under the session (e.g. a health probe that connected
-    // and immediately closed) — a protocol request already submitted to it
-    // may then never resolve, so fail instead of pending forever.
-    let mut finished_driver = None;
-    let (server_name, transcript, tls_transcript, transcript_commitments) = tokio::select! {
-        biased;
-        res = &mut setup => res?,
-        driver_res = driver_task.handle_mut() => {
-            if !established.load(Ordering::Acquire) {
-                return Err(driver_finished_early(driver_res));
-            }
-            // The peer closed the mux as its last act while this side was
-            // still finishing. Let setup complete and keep the driver's
-            // result: a finished handle cannot be polled a second time. Not a
-            // `select!` precondition, which is evaluated once, on entry.
-            finished_driver = Some(driver_res);
-            (&mut setup).await?
-        }
-    };
-
-    let driver_res = match finished_driver {
-        Some(res) => res,
-        None => driver_task.into_inner().await,
-    };
-    let recovered_compat: Compat<T> = driver_res
-        .map_err(|e| Error::MpcTlsFailed {
-            detail: format!("driver task join: {e}"),
-        })?
-        .map_err(|e| Error::MpcTlsFailed {
-            detail: format!("driver task: {e}"),
-        })?;
-    let recovered_io = recovered_compat.into_inner();
+    let ((server_name, transcript, tls_transcript, transcript_commitments), recovered_io) =
+        driver.run(&established, setup).await?;
 
     Ok(VerifierResult {
         partial_transcript: transcript,
