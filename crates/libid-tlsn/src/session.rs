@@ -901,7 +901,7 @@ mod tests {
             .expect("build runtime");
         let _peer = runtime.block_on(async {
             let (peer, socket) = duplex(1 << 16);
-            let (driver, mut handle) = Driver::spawn(socket);
+            let (driver, handle) = Driver::spawn(socket);
             let established = AtomicBool::new(true);
             let setup = async {
                 handle.close();
@@ -910,8 +910,7 @@ mod tests {
             let run = driver.run(&established, setup);
             timeout(Duration::from_millis(500), run)
                 .await
-                .err()
-                .expect("the driver waits for the peer");
+                .expect_err("the driver waits for the peer");
             // Time for the aborted task to unwind.
             sleep(Duration::from_millis(500)).await;
             peer
