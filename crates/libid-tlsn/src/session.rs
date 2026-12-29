@@ -13,6 +13,7 @@ use std::{
         Future,
         IntoFuture,
     },
+    pin::Pin,
     sync::atomic::{
         AtomicBool,
         Ordering,
@@ -178,13 +179,13 @@ impl<T: AsyncWrite + AsyncRead + Send + Unpin + 'static> Driver<T> {
     /// health probe that connected and immediately closed): a protocol request
     /// already submitted to it may then never resolve, so this fails instead of
     /// pending forever. After, it means the peer closed the mux, which is how a
-    /// session ends.
+    /// session ends. It is large, so it lies on the heap: by value, each future
+    /// around it would hold it once more.
     async fn run<S>(
         mut self,
         established: &AtomicBool,
-        setup: impl Future<Output = Result<S>>,
+        mut setup: Pin<Box<impl Future<Output = Result<S>>>>,
     ) -> Result<(S, T)> {
-        tokio::pin!(setup);
         let mut finished = None;
         let set_up = tokio::select! {
             biased;
@@ -488,7 +489,7 @@ where
 
     let (driver, mut handle) = Driver::spawn(socket);
     let established = AtomicBool::new(false);
-    let setup = async {
+    let setup = Box::pin(async {
         info!("Setting up MPC-TLS");
         let prover = handle
             .new_prover(ProverConfig::builder().build().map_err(|e| {
@@ -717,7 +718,7 @@ where
         handle.close();
 
         Ok((body, secrets, commitment_openings))
-    };
+    });
     let ((body, secrets, commitment_openings), recovered_io) =
         driver.run(&established, setup).await?;
 
@@ -736,7 +737,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>
 ) -> Result<VerifierResult<T>> {
     let (driver, mut handle) = Driver::spawn(socket);
     let established = AtomicBool::new(false);
-    let setup = async {
+    let setup = Box::pin(async {
         let verifier = handle
             .new_verifier(
                 VerifierConfig::builder()
@@ -863,7 +864,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>
             tls_transcript,
             transcript_commitments,
         ))
-    };
+    });
     let ((server_name, transcript, tls_transcript, transcript_commitments), recovered_io) =
         driver.run(&established, setup).await?;
 
@@ -895,10 +896,10 @@ mod tests {
         let (mut peer, socket) = duplex(1 << 16);
         let (driver, handle) = Driver::spawn(socket);
         let established = AtomicBool::new(true);
-        let setup = async {
+        let setup = Box::pin(async {
             handle.close();
             Ok(())
-        };
+        });
         let run = driver.run(&established, setup);
         timeout(Duration::from_millis(500), run)
             .await
@@ -909,6 +910,21 @@ mod tests {
             .await
             .expect("the driver ends")
             .expect("read what the driver sent");
+    }
+
+    /// A session's future is moved onto the stack of the thread that starts it
+    /// and held by each future that awaits it. What the session holds while it
+    /// runs is large, so it stays on the heap.
+    #[test]
+    fn a_sessions_future_is_small() {
+        let (one, other) = duplex(1);
+        let request = hyper::Request::new(http_body_util::Full::new(Bytes::new()));
+        let layout = |_: &[u8], _: &[u8]| unreachable!("no session runs");
+        let sizes = [
+            size_of_val(&verifier(one)),
+            size_of_val(&prover_generic(other, request, layout, |_| {})),
+        ];
+        assert!(sizes.iter().all(|size| *size < 1 << 12), "{sizes:?} bytes");
     }
 
     fn request(uri: &str) -> hyper::Request<()> {
