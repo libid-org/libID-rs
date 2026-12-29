@@ -141,6 +141,12 @@ fn declared_length(head: &[u8]) -> usize {
         .unwrap()
 }
 
+/// Whether `sent` holds a whole request: its head and the body the head declares.
+fn holds_request(sent: &[u8]) -> bool {
+    find(sent, b"\r\n\r\n")
+        .is_some_and(|at| sent.len() >= at + 4 + declared_length(&sent[..at]))
+}
+
 /// Puts a request on the wire.
 trait Exchange {
     /// Drive the request through hyper's http1 client over an in-memory pipe
@@ -156,17 +162,12 @@ impl Exchange for hyper::Request<Full<Bytes>> {
         let server = tokio::spawn(async move {
             let mut sent = Vec::new();
             let mut buf = [0u8; 4096];
-            loop {
+            while !holds_request(&sent) {
                 let n = server_io.read(&mut buf).await.expect("read");
                 if n == 0 {
                     break;
                 }
                 sent.extend_from_slice(&buf[..n]);
-                if let Some(at) = find(&sent, b"\r\n\r\n") {
-                    if sent.len() >= at + 4 + declared_length(&sent[..at]) {
-                        break;
-                    }
-                }
             }
             server_io.write_all(&response).await.expect("write");
             server_io.shutdown().await.expect("shutdown");
