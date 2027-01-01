@@ -15,6 +15,7 @@ record the libID on-chain verifiers check.
 | `libid-signer` | yes | `ManagedSigner` — one signing identity over a local hex key or an AWS KMS key: EIP-191 claim signing (byte-compatible with `libid_crypto::EthClaimSigner`), bare prehash signing (the tlsn `Secp256k1Eth` format), alloy transaction wallets, public-key accessors, and `SignerSource::from_spec` shape-classified key-spec parsing (64-hex → local key; a KMS key id, alias or ARN → KMS; anything else refused without quoting it). |
 | `libid-limits` | yes | Per-client limits: fixed-window `<count>/<window>` settings (`2M/1h,15M/24h`) and the windows a moment falls in, with storage left to the caller; and the client a proxied request came from — the rightmost `X-Forwarded-For` entry or `CF-Connecting-IP`, an IPv6 address keyed at its /48, a missing header refused. Minimal deps: `http`, `ipnet`, `forwarded-header-value`, `humantime`, `bytesize`. |
 | `libid-tlsn` | **no — git only** | The MPC-TLS session driver over the upstream `tlsn` crate: `prover_generic` and `verifier` over any async socket, the attested-data record built from what a session was observed to be, WebPKI root store. |
+| `libid-tlsn-softspoken` | **no — git only** | `libid-tlsn`'s source over [libid-org/tlsn](https://github.com/libid-org/tlsn), the fork whose session setup uses SoftSpoken OT. Its provers and verifiers set up sessions only with each other, so a prover that meets both kinds of notary depends on both crates. |
 
 ## The tlsn git-dep caveat
 

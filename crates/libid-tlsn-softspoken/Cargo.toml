@@ -1,0 +1,39 @@
+# libid-tlsn's own source built over libid-org/tlsn, the fork of the release
+# libid-tlsn takes that sets a session up with SoftSpoken OT in place of KOS.
+# The two cannot set up a session with each other, so a process that meets
+# both kinds of peer depends on both crates. Git-only, as libid-tlsn is.
+[package]
+name = "libid-tlsn-softspoken"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "libid-tlsn over the tlsn fork whose session setup uses SoftSpoken OT: the same prover and verifier, for peers built on that fork."
+publish = false
+
+[lib]
+path = "../libid-tlsn/src/lib.rs"
+
+[dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libid-transcript.workspace = true
+thiserror.workspace = true
+# tlsn v0.1.0-beta.1 with Ferret bootstrapped by SoftSpoken (k = 8).
+tlsn = { git = "https://github.com/libid-org/tlsn", rev = "c06c93d2d34bf415942d3901e3894b2a893399c6" }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "macros"] }
+tokio-util.workspace = true
+tracing.workspace = true
+webpki-root-certs.workspace = true
+
+[dev-dependencies]
+libid-tlsn = { path = "../libid-tlsn" }
+libid-transcript = { workspace = true, features = ["test-helpers"] }
+rangeset = "0.4"
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
+
+[lints]
+workspace = true
